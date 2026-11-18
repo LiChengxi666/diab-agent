@@ -1,0 +1,327 @@
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import {createHash, randomUUID} from 'node:crypto';
+import {AsyncLocalStorage} from 'node:async_hooks';
+import {mkdir, mkdtemp, readFile, rm, stat} from 'node:fs/promises';
+import {pathToFileURL, fileURLToPath} from 'node:url';
+import {setTimeout as sleep} from 'node:timers/promises';
+import {createSweetSession} from './session.mjs';
+import {createRuntimeTools} from './runtime-tools.mjs';
+import {goalToolSpecs, isGoalAction} from './goal-tool-specs.mjs';
+import {projectDeviceEvidence, projectOperation, renderDeviceGoal, upgradeDecisionSession} from './goal-device-policy.mjs';
+import {SnapshotStore} from './snapshot-store.mjs';
+import {atomicWrite, bindGoalPlatform} from './goal-platform.mjs';
+import {denyRelayWrite, isWriteMode, profileForSnapshot, stateDirectory} from './goal-instance-config.mjs';
+import {allowlistFile, permitsBinding, readWriteBindings} from './goal-relay-allowlist.mjs';
+import {AapsRelayClient, createGoalSimulationActions, executeGoalCycle, goalToolEvidence,
+  simulationTransport, validateGoalInterval, validateGoalRecheck} from '../dist/goal-shared.mjs';
+
+const skillRoot = fileURLToPath(new URL('../skill-source/skills/blood-glucose-management/', import.meta.url));
+const operationQuery = 'aaps_get_operation_status';
+const relayTool = new AsyncLocalStorage();
+const iso = at => new Date(at).toISOString();
+
+async function untilAbort(signal, start) {
+  signal.throwIfAborted();
+  let abort;
+  try {
+    const cancelled = new Promise((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, {once: true});
+    });
+    return await Promise.race([start(), cancelled]);
+  } finally { signal.removeEventListener('abort', abort); }
+}
+
+export function validateConfig(config, probe = false, allowsWrite = denyRelayWrite, allowRevoked = false) {
+  validateGoalInterval(config.intervalMinutes);
+  if (typeof config.objective !== 'string' || !config.objective.trim() || config.objective.length > 2000) {
+    throw Error('Invalid goal objective');
+  }
+  if ((probe && !isWriteMode(config.relay)) || (!allowRevoked && isWriteMode(config.relay) && !allowsWrite(config.relay))) throw Error('Unapproved simulator binding');
+  if (config.relay && (!['write', 'read'].includes(config.relay.mode ?? 'write') ||
+      !config.relay.aiKey?.trim() || !/^[a-zA-Z0-9_-]+$/.test(config.relay.deviceId) ||
+      new URL(config.relay.baseUrl).protocol !== 'https:')) throw Error('Invalid relay binding');
+  if (!probe && (typeof config.nightscout?.url !== 'string' || new URL(config.nightscout.url).protocol !== 'https:')) {
+    throw Error('Configure an HTTPS Nightscout source');
+  }
+  return config;
+}
+
+export function takeDue(state, now, interval, firstReason) {
+  const due = Math.min(state.nextPeriodicAt, state.extraWake?.at ?? Infinity);
+  if (now < due && !firstReason) return null;
+  const periodic = state.nextPeriodicAt <= now;
+  if (periodic) state.nextPeriodicAt += (Math.floor((now - state.nextPeriodicAt) / interval) + 1) * interval;
+  if (state.extraWake?.at <= now) delete state.extraWake;
+  return {reason: firstReason ?? (periodic ? 'periodic' : 'extra'), scheduledAt: firstReason ? now : due};
+}
+
+export function scopedRelayRequest(runId, config, signal, observe, fetcher = fetch, allowsWrite = denyRelayWrite) {
+  const root = config.baseUrl + '/api/v1/';
+  const device = root + 'device/' + encodeURIComponent(config.deviceId) + '/';
+  return async (requestRun, method, address, headerJson, body) => {
+    signal.throwIfAborted();
+    const url = new URL(address);
+    const target = url.origin + url.pathname;
+    const tail = target.startsWith(device) ? target.slice(device.length) : '';
+    if (requestRun !== runId || url.username || url.password || url.hash ||
+        JSON.parse(headerJson)['X-AI-Key'] !== config.aiKey ||
+        !((method === 'POST' && tail === 'commands' && !url.search) ||
+          (method === 'GET' && (/^(status|treatments|capabilities|audit|requests\/[A-Za-z0-9_-]+)$/.test(tail) ||
+            (target.startsWith(root) && /^commands\/[A-Za-z0-9_-]+$/.test(target.slice(root.length))))))) {
+      throw Error('Request outside allowed simulation API');
+    }
+    const headers = JSON.parse(headerJson);
+    const limited = {'X-AI-Key': config.aiKey};
+    for (const key of ['Content-Type', 'X-Request-ID']) if (typeof headers[key] === 'string') limited[key] = headers[key];
+    if (method === 'POST') {
+      const tool = relayTool.getStore();
+      if (!isWriteMode(config) || !isGoalAction(tool) || tool === operationQuery || !await allowsWrite(config)) throw Error('Unapproved command submission');
+      signal.throwIfAborted();
+      const command = JSON.parse(body);
+      // Do not match the older software consumer's dispatch namespace.
+      command.reason = 'sweet-goal-command-v2/' + tool + ' ' + command.reason.replace(/^Agent 持续目标仿真：/, '');
+      body = JSON.stringify(command);
+      observe({event: 'simulator_post_attempt', runId, tool, requestId: limited['X-Request-ID']});
+    }
+    const response = await fetcher(url, {method, headers: limited, redirect: 'error',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]), ...(method === 'POST' ? {body} : {})});
+    const responseBody = await response.text();
+    if (responseBody.length > 2 * 1024 * 1024) throw Error('Simulator response too large');
+    if (method === 'POST') {
+      let data;
+      try { data = JSON.parse(responseBody).data; } catch {}
+      observe({event: 'simulator_post_response', runId, httpStatus: response.status,
+        requestId: limited['X-Request-ID'], operationId: data?.command_id, relayStatus: data?.status});
+    }
+    return {status: response.status, body: responseBody};
+  };
+}
+
+async function openToolBridge(invoke) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'sweet-goal-'));
+  const socket = path.join(directory, 'tools.sock');
+  const server = http.createServer(async (req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    try {
+      if (req.method !== 'POST' || req.url !== '/tool') throw Error('Unexpected bridge request');
+      let raw = '';
+      for await (const chunk of req) {
+        raw += chunk;
+        if (raw.length > 65536) throw Error('Oversized tool arguments');
+      }
+      res.end(JSON.stringify({ok: true, result: (await invoke(JSON.parse(raw))) ?? null}));
+    } catch {
+      res.end(JSON.stringify({ok: false, error: 'Goal tool did not complete; no command replay. Do not treat missing values as zero.'}));
+    }
+  });
+  try {
+    await new Promise((resolve, reject) => {server.once('error', reject); server.listen(socket, resolve);});
+    return {socket, async close() {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+      await rm(directory, {recursive: true, force: true});
+    }};
+  } catch (error) { await rm(directory, {recursive: true, force: true}); throw error; }
+}
+
+export async function runGoal({config, directory, journalDirectory = path.join(directory, 'action-journal'), state, run, signal,
+  save, observe, probe, allowsWrite = denyRelayWrite}) {
+  let runtime, harness, bridge, simulator, unbind, session, tools;
+  const mayWrite = isWriteMode(config.relay) && await allowsWrite(config.relay);
+  const calls = new Set(goalToolSpecs.map(spec => spec.name));
+  const actions = [];
+  const pending = new Set();
+  let probeCallId;
+  let probeAccepted = false;
+  const dispatch = async (name, args, callId) => {
+    signal.throwIfAborted();
+    if (!calls.has(name) || !args || typeof args !== 'object' || Array.isArray(args) || !callId) throw Error('Invalid tool call');
+    if (name === 'schedule_goal_wake') {
+      const wake = validateGoalRecheck(args.at, args.reason, Date.now());
+      if (!state.extraWake || wake.at < state.extraWake.at) {
+        state.extraWake = wake;
+        await save();
+      }
+      return {scheduled: true, at: iso(state.extraWake.at), reason: state.extraWake.reason};
+    }
+    if (isGoalAction(name)) {
+      if (!simulator) throw Error('This goal has no operation tools');
+      const mutation = name !== operationQuery;
+      if (probe && mutation) {
+        if (name !== 'aaps_record_carbs' || args.carbsG !== 1 || (probeCallId && probeCallId !== callId)) {
+          throw Error('Only the exact requested record is permitted');
+        }
+        probeCallId = callId;
+      }
+      const record = await relayTool.run(name, () => simulator.invoke(name.replace(/^aaps_/, 'simulation_'), args, callId));
+      const receipt = projectOperation(record.receipt);
+      actions.push({...record, tool: name, receipt: {...record.receipt, ...receipt}});
+      observe({event: 'device_tool_result', runId: run.id, tool: name, status: receipt.status,
+        operationId: record.receipt.operationId, code: record.receipt.diagnostics?.code ?? record.receipt.errorCode});
+      return receipt;
+    }
+    const tool = tools.find(item => item.name === name);
+    return projectDeviceEvidence(name, goalToolEvidence(name, await tool.execute(args, {callId, agent: {id: session.id}})));
+  };
+  const invoke = (...args) => {
+    const task = dispatch(...args);
+    pending.add(task);
+    void task.finally(() => pending.delete(task)).catch(() => {});
+    return task;
+  };
+  const relayAudit = event => {
+    if (event.event === 'simulator_post_response' && event.httpStatus >= 200 && event.httpStatus < 300 &&
+        /^cmd_[a-z0-9_-]+$/i.test(event.operationId ?? '')) probeAccepted = true;
+    observe(event);
+  };
+  try {
+    run.stage = 'harness_start';
+    bridge = await openToolBridge(({sessionId, name, args, callId}) => {
+      if (!session || sessionId !== session.id) throw Error('Goal session mismatch');
+      if (isGoalAction(name)) observe({event: 'model_tool_call', runId: run.id, tool: name, callId});
+      return invoke(name, args, callId);
+    });
+    harness = createSweetSession({model: config.model, skillRoot, home: path.join(directory, 'dsh'),
+      resumeSessionId: state.sessionId, goalSocket: bridge.socket, goalWrite: mayWrite});
+    await untilAbort(signal, () => harness.start());
+    session = state.sessionId ? harness.session(state.sessionId) : harness.session();
+    state.sessionId = session.id;
+    run.sessionId = session.id;
+    await save();
+    const relayConfig = config.relay;
+    if (relayConfig) unbind = bindGoalPlatform({journal: journalDirectory,
+      request: scopedRelayRequest(run.id, relayConfig, signal, relayAudit, fetch, allowsWrite)});
+    const relay = relayConfig ? new AapsRelayClient(relayConfig, simulationTransport(run.id, relayConfig)) : undefined;
+    const {createRuntime} = await import(pathToFileURL(path.join(skillRoot, 'runtime/dist/index.js')).href);
+    const ns = probe ? undefined : config.nightscout;
+    runtime = createRuntime({nightscout: ns, stateDir: path.join(directory, 'skill')}, {
+      relayProvider: relay,
+      async fetch(input, options) {
+        const headers = new Headers(options.headers);
+        if (ns?.authType === 'access_token' && ns.apiToken) headers.set('api-secret', ns.apiToken);
+        return fetch(input, {...options, headers, signal: AbortSignal.any([signal, options.signal].filter(Boolean)), redirect: 'error'});
+      },
+    });
+    const goalRuntime = config.profile && !probe ? {...runtime, async snapshot(options) {
+      const captured = await runtime.snapshot(options);
+      return {...captured, profile: profileForSnapshot(config.profile, captured.asOf),
+        warnings: [...(captured.warnings ?? []), 'Profile is a manually configured snapshot override for this goal; not verified as the active/historical pump profile.']};
+    }} : runtime;
+    tools = createRuntimeTools(goalRuntime, session.id, new SnapshotStore(path.join(directory, 'snapshots')));
+    if (mayWrite) simulator = createGoalSimulationActions(session.id, run.id, relayConfig, async () => relay, async () => signal.throwIfAborted());
+    run.stage = 'goal_cycle';
+    const previous = (await simulator?.context() ?? []).slice(-30).map(item => ({
+      action: item.action, description: item.description, blocksNewBolus: item.blocksBolus,
+      ...projectOperation({operationId: item.operationId, status: item.status, errorCode: item.errorCode}),
+    }));
+    const objective = probe ? '请将我明确提供的 1 g 碳水记录提交到配置的设备，不要提交其他操作。提交后查询同一命令编号并报告服务器回执。' : config.objective;
+    run.text = await executeGoalCycle({
+      invoke: (name, args) => invoke(name, args, run.id + ':' + name),
+      async turn(prompt) {
+        const result = await untilAbort(signal, () => session.run(prompt));
+        if (!result.finalResponse?.trim()) throw Error('Missing model answer');
+        return result.finalResponse;
+      },
+    }, objective, new Date(run.startedAt), run.reason, {baseUrl: '', deviceId: ''}, config.intervalMinutes,
+    evidence => renderDeviceGoal({evidence, now: new Date(run.startedAt), reason: probe ? '用户请求' : run.reason,
+      objective, intervalMinutes: config.intervalMinutes, mayWrite, previous,
+      patient: config.patient ?? {}, glucose: config.glucose ?? {}}));
+    if (probe && !probeAccepted) throw Error('Simulator record not accepted');
+  } finally {
+    run.simulationActions = actions;
+    simulator?.close();
+    try { await harness?.close(); }
+    finally {
+      try { await bridge?.close(); await Promise.allSettled([...pending]); }
+      finally { runtime?.close(); unbind?.(); }
+    }
+  }
+}
+
+async function main() {
+  process.umask(0o077);
+  const [configFile, stateDir, mode, ...rest] = process.argv.slice(2);
+  if (!configFile || !stateDir || rest.length || (mode && mode !== '--probe')) throw Error('Usage: start:goal -- CONFIG STATE [--probe]');
+  if (((await stat(configFile)).mode & 0o077) !== 0) throw Error('Configuration must be private');
+  const probe = mode === '--probe';
+  const raw = JSON.parse(await readFile(configFile, 'utf8'));
+  const allowsWrite = async relay => {
+    try { return permitsBinding(await readWriteBindings(allowlistFile), relay); }
+    catch { return false; }
+  };
+  const permitted = await allowsWrite(raw.relay);
+  const config = validateConfig(raw, probe, () => permitted, !probe);
+  const directory = stateDirectory(stateDir, config.stateRevision);
+  await mkdir(directory, {recursive: true, mode: 0o700});
+  if (((await stat(directory)).mode & 0o077) !== 0) throw Error('State directory must be private');
+  const file = path.join(directory, 'goal.json');
+  const interval = config.intervalMinutes * 60000;
+  const binding = createHash('sha256').update(JSON.stringify([probe, config.objective, config.nightscout?.url,
+    config.relay?.baseUrl, config.relay?.deviceId, config.model.baseUrl, config.model.model, interval])).digest('hex');
+  let state;
+  try { state = JSON.parse(await readFile(file, 'utf8')); }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    state = {version: 1, binding, nextPeriodicAt: Date.now(), runs: []};
+  }
+  if (state.version !== 1 || state.binding !== binding || !Array.isArray(state.runs) ||
+      !Number.isSafeInteger(state.nextPeriodicAt) || (state.extraWake && !Number.isSafeInteger(state.extraWake.at))) {
+    throw Error('Invalid state or changed goal binding; use a new state directory');
+  }
+  if (probe && state.runs.length) throw Error('Probe already attempted; never replay');
+  upgradeDecisionSession(state);
+  let saving = Promise.resolve();
+  const save = () => {
+    const payload = JSON.stringify(state);
+    return saving = saving.catch(() => {}).then(() => atomicWrite(file, payload));
+  };
+  const observe = entry => console.log(JSON.stringify({at: iso(Date.now()), ...entry}));
+  const shutdown = new AbortController();
+  for (const name of ['SIGINT', 'SIGTERM']) process.once(name, () => shutdown.abort());
+  for (const item of state.runs) if (item.status === 'running') {
+    item.status = 'interrupted';
+    item.finishedAt = Date.now();
+    observe({event: 'previous_round_interrupted', runId: item.id});
+  }
+  await save();
+  observe({event: 'service_ready', intervalMinutes: config.intervalMinutes, nextPeriodicAt: iso(state.nextPeriodicAt), probe});
+  while (!shutdown.signal.aborted) {
+    const now = Date.now();
+    const due = takeDue(state, now, interval, probe ? 'simulation_probe' : undefined);
+    if (!due) {
+      await sleep(Math.min(30000, Math.min(state.nextPeriodicAt, state.extraWake?.at ?? Infinity) - now),
+        undefined, {signal: shutdown.signal}).catch(error => { if (!shutdown.signal.aborted) throw error; });
+      continue;
+    }
+    const run = {id: randomUUID(), ...due, startedAt: now, status: 'running'};
+    state.runs = [...state.runs, run].slice(-100);
+    await save();
+    observe({event: 'round_started', runId: run.id, reason: run.reason, scheduledAt: iso(run.scheduledAt),
+      nextPeriodicAt: iso(state.nextPeriodicAt)});
+    const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(8 * 60000)]);
+    try {
+      await runGoal({config, directory, journalDirectory: path.resolve(stateDir, 'action-journal'),
+        state, run, signal, save, observe, probe, allowsWrite});
+      run.status = 'completed';
+    } catch {
+      run.status = signal.aborted ? 'interrupted' : 'failed';
+    }
+    run.finishedAt = Date.now();
+    await save();
+    observe({event: 'round_finished', runId: run.id, status: run.status, sessionId: run.sessionId,
+      stage: run.stage, nextPeriodicAt: iso(state.nextPeriodicAt), extraAt: state.extraWake && iso(state.extraWake.at)});
+    if (probe) return run.status === 'completed' ? 0 : 1;
+  }
+  return 0;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  try { process.exitCode = await main(); }
+  catch (error) {
+    console.error(JSON.stringify({event: 'service_failed', kind: error.code ?? error.name}));
+    process.exitCode = 1;
+  }
+}

@@ -1,0 +1,14 @@
+[Unit]
+Description=Private Sweet Agent management console
+
+[Service]
+WorkingDirectory=%h/apps/sweet-goal-service/harness
+ExecStart=%h/.local/bin/node src/goal-console.mjs ../private 18449
+Environment=XDG_RUNTIME_DIR=%t
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

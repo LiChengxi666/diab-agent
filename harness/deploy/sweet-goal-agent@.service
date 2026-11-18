@@ -1,0 +1,15 @@
+[Unit]
+Description=Sweet Agent scheduled goal %i
+
+[Service]
+WorkingDirectory=%h/apps/sweet-goal-service/harness
+ExecStart=/usr/bin/flock --no-fork --nonblock %h/apps/sweet-goal-service/private/instances/%i/state/service.lock %h/.local/bin/node src/goal-service.mjs ../private/instances/%i/goal.json ../private/instances/%i/state
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=20
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

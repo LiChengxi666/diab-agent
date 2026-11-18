@@ -1,0 +1,3 @@
+[submodule "harness/skill-source"]
+	path = harness/skill-source
+	url = https://github.com/THU-CST-SAST/sweet-agent-skill.git

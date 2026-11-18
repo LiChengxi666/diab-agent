@@ -1,0 +1,29 @@
+{
+  "name": "diab-agent-loop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build:goal": "node scripts/build-goal-service.mjs",
+    "start:goal": "node src/goal-service.mjs",
+    "start:console": "node src/goal-console.mjs ../private",
+    "test": "npm run build:goal && node --test tests/*.test.mjs",
+    "setup:skill": "npm --prefix skill-source/skills/blood-glucose-management/runtime ci && npm --prefix skill-source/skills/blood-glucose-management/runtime run build"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.1.7-rc.2",
+    "@deepseek-ai/dsh-llm-pi-ai": "0.1.7-rc.2",
+    "@deepseek-ai/dsh-sdk-client": "0.1.7-rc.2",
+    "@deepseek-ai/dsh-sdk-jsonrpc-server": "0.1.7-rc.2",
+    "@deepseek-ai/dsh-sdk-protocol": "0.1.7-rc.2",
+    "@deepseek-ai/dsh-tools": "0.1.7-rc.2",
+    "axios": "1.21.1",
+    "crypto-js": "4.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.10"
+  }
+}

@@ -1,0 +1,15 @@
+node_modules/
+dist/
+/private/
+.state/
+.env
+.env.*
+*.log
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.pem
+*.key
+.DS_Store
+._*

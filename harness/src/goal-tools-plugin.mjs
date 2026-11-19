@@ -20,7 +20,7 @@ export function apply(ctx) {
           res.on('end', () => {
             try {
               const reply = JSON.parse(raw);
-              if (!reply.ok) throw Error(reply.error);
+              if (!reply.ok) throw Error(typeof reply.error === 'object' ? JSON.stringify(reply.error) : reply.error);
               resolve(reply.result);
             } catch (error) { reject(error); }
           });

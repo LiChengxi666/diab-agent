@@ -51,7 +51,8 @@ test('private console imports legacy, creates, renames, isolates processes and m
   await writeFile(path.join(root, 'goal.json'), JSON.stringify(legacy), {mode: 0o600});
   await mkdir(path.join(root, 'state'));
   await writeFile(path.join(root, 'state', 'goal.json'), JSON.stringify({nextPeriodicAt: 200, runs: [
-    {id: 'r1', status: 'completed', startedAt: 100, text: 'sensitive result'},
+    {id: 'r1', status: 'failed', startedAt: 100, text: 'sensitive result',
+      error: {kind: 'INVALID_WAKE', stage: 'goal_cycle', message: 'Invalid wake private-model private-relay private-ns'}},
   ]}));
   const server = createGoalConsole({root, accessKey, units, probeModel: async model => {
     if (model.apiKey === 'bad-model') throw Object.assign(Error('fixture rejected model credentials'), {status: 422});
@@ -74,6 +75,9 @@ test('private console imports legacy, creates, renames, isolates processes and m
   const get = route => fetch(origin + '/api/' + route, {headers: {Cookie: cookie}});
   const current = await (await get('agents/legacy')).json();
   assert.equal(current.runs[0].text, 'sensitive result');
+  assert.equal(current.runs[0].error.kind, 'INVALID_WAKE');
+  assert.match(current.runs[0].error.message, /Invalid wake/);
+  assert.doesNotMatch(JSON.stringify(current.runs[0].error), /private-model|private-relay|private-ns/);
   assert.equal(current.system.pid, 4321);
   const approved = (await (await get('write-bindings')).json()).bindings;
   assert.equal(approved.length, 1);

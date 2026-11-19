@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {goalActivityEvidence} from './goal-activity-evidence.mjs';
 
 const number = description => ({type:'number', description});
 const string = description => ({type:'string', description});
@@ -7,9 +8,9 @@ const window = {historyMinutes:number('Recent minutes; 1440 = one day, 10080 = o
 export const READ_TOOL_SPECS = [
   {name:'search_knowledge', description:'Search the packaged, reviewed glucose knowledge. Judge relevance; read skill references before making medical claims.', parameters:{query:{...string('Search query in user language'),required:true},limit:number('Maximum candidates, up to 24')}},
   {name:'aaps_read_history', description:'Read treatment history ending at current time. Prefer the configured AAPS relay, falling back to NS if unavailable or empty. Check source and coverage; do not assume complete AAPS history. For historical windows use read_patient_snapshot with an explicit asOf.', parameters:{historyMinutes:window.historyMinutes}},
-  {name:'aaps_read_state', description:'Read current glucose, IOB/COB and profile from configured NS. Missing or stale values are not zero. For a specified time window use read_patient_snapshot instead.', parameters:{}},
+  {name:'aaps_read_state', description:'Read NS patient observations and AAPS relay status separately. Only the relay describes the configured device. Missing or stale values are not zero. For a specified time window use read_patient_snapshot instead.', parameters:{}},
   {name:'aaps_read_profile', description:'Read the current configured Nightscout profile, not a historical profile. Read-only; not a permanent profile edit tool.', parameters:{}},
-  {name:'aaps_read_pump_status', description:'Read current status from the configured relay device. Missing current basal rate must not be substituted with a suggested or scheduled rate.', parameters:{}},
+  {name:'aaps_read_pump_status', description:'Read status of the configured device from its AAPS relay only. Check connection and field freshness separately. Never substitute Nightscout values for missing relay fields.', parameters:{}},
   {name:'aaps_get_operation_status', description:'Check the receipt of an existing operation. Never resubmit the treatment command to poll its status.', parameters:{operationId:{...string('Existing operation ID'),required:true}}},
 ];
 
@@ -45,7 +46,8 @@ export function createRuntimeTools(runtime, ownerId, snapshotStore) {
     return {snapshotId:id,source:data.sourceUrl??'configured_nightscout',asOf:data.asOf,
       counts:{glucose:data.entries?.length??0,treatments:data.treatments?.length??0},
       recentGlucose:data.entries?.slice(-12),recentTreatments:data.treatments?.slice(-20),
-      profile:data.profile, deviceStatus:data.deviceStatus,warnings:data.warnings};
+      profile:data.profile, deviceStatus:data.deviceStatus,warnings:data.warnings,
+      missingInputEvidence:goalActivityEvidence(data)};
   }});
   tools.push({name:'analyze_state',description:'Compute deterministic glucose statistics, trends and risk flags for an existing snapshot; does not generate the final answer.',parameters:{snapshotId:{type:'string',required:true},route:{type:'string',enum:['current_state','daily_report','weekly_report']}},async execute(args,exec){
     own(exec);

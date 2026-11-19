@@ -273,6 +273,11 @@ function drawRuns() {
       code.textContent = [action.tool, action.status, action.operationId].filter(Boolean).join(' · ');
       body.append(code);
     }
+    if (run.error) {
+      const error = document.createElement('p');
+      error.textContent = ['失败原因', run.error.stage, run.error.kind, run.error.message].filter(Boolean).join(' · ');
+      body.append(error);
+    }
     body.append(document.createTextNode(run.text || (run.stage ? '阶段：' + run.stage : '暂无结果')));
     details.append(summary, body);
     const li = document.createElement('li');

@@ -11,6 +11,10 @@ import {createRuntimeTools} from './runtime-tools.mjs';
 import {goalToolSpecs, isGoalAction} from './goal-tool-specs.mjs';
 import {projectDeviceEvidence, projectOperation, renderDeviceGoal, upgradeDecisionSession} from './goal-device-policy.mjs';
 import {SnapshotStore} from './snapshot-store.mjs';
+import {goalTrendReview} from './goal-trend-review.mjs';
+import {decisionFacts, observationIndex} from './goal-decision-facts.mjs';
+import {checkGoalConditions} from './goal-condition-check.mjs';
+import {errorDetail, saveDurably} from './goal-errors.mjs';
 import {atomicWrite, bindGoalPlatform} from './goal-platform.mjs';
 import {denyRelayWrite, isWriteMode, profileForSnapshot, stateDirectory} from './goal-instance-config.mjs';
 import {allowlistFile, permitsBinding, readWriteBindings} from './goal-relay-allowlist.mjs';
@@ -54,8 +58,17 @@ export function takeDue(state, now, interval, firstReason) {
   if (now < due && !firstReason) return null;
   const periodic = state.nextPeriodicAt <= now;
   if (periodic) state.nextPeriodicAt += (Math.floor((now - state.nextPeriodicAt) / interval) + 1) * interval;
-  if (state.extraWake?.at <= now) delete state.extraWake;
+  if (state.extraWake?.at <= now || (periodic && interval >= 300000 && state.extraWake?.at <= now + 60000)) delete state.extraWake;
   return {reason: firstReason ?? (periodic ? 'periodic' : 'extra'), scheduledAt: firstReason ? now : due};
+}
+
+export function goalWake(args, now) {
+  if ((args.at != null) === (args.afterMinutes != null)) throw Object.assign(Error('Provide exactly one of at or afterMinutes.'), {code: 'INVALID_WAKE'});
+  if (args.afterMinutes != null && (!Number.isFinite(args.afterMinutes) || args.afterMinutes < 15 || args.afterMinutes > 10080)) {
+    throw Object.assign(Error('afterMinutes must be between 15 and 10080.'), {code: 'INVALID_WAKE'});
+  }
+  try { return validateGoalRecheck(args.at ?? iso(now + args.afterMinutes * 60000), args.reason, now); }
+  catch (error) { throw Object.assign(error, {code: 'INVALID_WAKE', earliestAt: iso(now + 15 * 60000)}); }
 }
 
 export function scopedRelayRequest(runId, config, signal, observe, fetcher = fetch, allowsWrite = denyRelayWrite) {
@@ -100,7 +113,7 @@ export function scopedRelayRequest(runId, config, signal, observe, fetcher = fet
   };
 }
 
-async function openToolBridge(invoke) {
+async function openToolBridge(invoke, secrets) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'sweet-goal-'));
   const socket = path.join(directory, 'tools.sock');
   const server = http.createServer(async (req, res) => {
@@ -113,8 +126,8 @@ async function openToolBridge(invoke) {
         if (raw.length > 65536) throw Error('Oversized tool arguments');
       }
       res.end(JSON.stringify({ok: true, result: (await invoke(JSON.parse(raw))) ?? null}));
-    } catch {
-      res.end(JSON.stringify({ok: false, error: 'Goal tool did not complete; no command replay. Do not treat missing values as zero.'}));
+    } catch (error) {
+      res.end(JSON.stringify({ok: false, error: errorDetail(error, 'tool', secrets)}));
     }
   });
   try {
@@ -136,16 +149,20 @@ export async function runGoal({config, directory, journalDirectory = path.join(d
   const pending = new Set();
   let probeCallId;
   let probeAccepted = false;
+  let currentFacts;
   const dispatch = async (name, args, callId) => {
     signal.throwIfAborted();
     if (!calls.has(name) || !args || typeof args !== 'object' || Array.isArray(args) || !callId) throw Error('Invalid tool call');
     if (name === 'schedule_goal_wake') {
-      const wake = validateGoalRecheck(args.at, args.reason, Date.now());
+      const wake = goalWake(args, Date.now());
       if (!state.extraWake || wake.at < state.extraWake.at) {
         state.extraWake = wake;
         await save();
       }
       return {scheduled: true, at: iso(state.extraWake.at), reason: state.extraWake.reason};
+    }
+    if (name === 'check_goal_conditions') {
+      return checkGoalConditions(args, Date.now());
     }
     if (isGoalAction(name)) {
       if (!simulator) throw Error('This goal has no operation tools');
@@ -159,12 +176,33 @@ export async function runGoal({config, directory, journalDirectory = path.join(d
       const record = await relayTool.run(name, () => simulator.invoke(name.replace(/^aaps_/, 'simulation_'), args, callId));
       const receipt = projectOperation(record.receipt);
       actions.push({...record, tool: name, receipt: {...record.receipt, ...receipt}});
+      run.simulationActions = actions;
+      await save();
       observe({event: 'device_tool_result', runId: run.id, tool: name, status: receipt.status,
         operationId: record.receipt.operationId, code: record.receipt.diagnostics?.code ?? record.receipt.errorCode});
       return receipt;
     }
-    const tool = tools.find(item => item.name === name);
-    return projectDeviceEvidence(name, goalToolEvidence(name, await tool.execute(args, {callId, agent: {id: session.id}})));
+    const read = async (toolName, parameters) => {
+      const tool = tools.find(item => item.name === toolName);
+      try {
+        return projectDeviceEvidence(toolName, goalToolEvidence(toolName,
+          await tool.execute(parameters, {callId, agent: {id: session.id}})));
+      } catch (error) {
+        signal.throwIfAborted();
+        if (toolName !== 'aaps_read_pump_status') throw error;
+        return {...projectDeviceEvidence(toolName, null), error: errorDetail(error, toolName,
+          [config.model?.apiKey, config.relay?.aiKey, config.nightscout?.apiToken])};
+      }
+    };
+    if (name !== 'aaps_read_state') return read(name, args);
+    const [patient, configuredDevice] = await Promise.allSettled([
+      read(name, args), read('aaps_read_pump_status', {}),
+    ]);
+    signal.throwIfAborted();
+    return {
+      nightscoutPatient: patient.status === 'fulfilled' ? patient.value : {source: 'nightscout', status: 'failed'},
+      configuredDevice: configuredDevice.status === 'fulfilled' ? configuredDevice.value : projectDeviceEvidence('aaps_read_pump_status', null),
+    };
   };
   const invoke = (...args) => {
     const task = dispatch(...args);
@@ -183,7 +221,7 @@ export async function runGoal({config, directory, journalDirectory = path.join(d
       if (!session || sessionId !== session.id) throw Error('Goal session mismatch');
       if (isGoalAction(name)) observe({event: 'model_tool_call', runId: run.id, tool: name, callId});
       return invoke(name, args, callId);
-    });
+    }, [config.model?.apiKey, config.relay?.aiKey, config.nightscout?.apiToken]);
     harness = createSweetSession({model: config.model, skillRoot, home: path.join(directory, 'dsh'),
       resumeSessionId: state.sessionId, goalSocket: bridge.socket, goalWrite: mayWrite});
     await untilAbort(signal, () => harness.start());
@@ -210,25 +248,49 @@ export async function runGoal({config, directory, journalDirectory = path.join(d
       return {...captured, profile: profileForSnapshot(config.profile, captured.asOf),
         warnings: [...(captured.warnings ?? []), 'Profile is a manually configured snapshot override for this goal; not verified as the active/historical pump profile.']};
     }} : runtime;
-    tools = createRuntimeTools(goalRuntime, session.id, new SnapshotStore(path.join(directory, 'snapshots')));
+    const snapshotStore = new SnapshotStore(path.join(directory, 'snapshots'));
+    tools = createRuntimeTools(goalRuntime, session.id, snapshotStore);
     if (mayWrite) simulator = createGoalSimulationActions(session.id, run.id, relayConfig, async () => relay, async () => signal.throwIfAborted());
     run.stage = 'goal_cycle';
     const previous = (await simulator?.context() ?? []).slice(-30).map(item => ({
       action: item.action, description: item.description, blocksNewBolus: item.blocksBolus,
       ...projectOperation({operationId: item.operationId, status: item.status, errorCode: item.errorCode}),
     }));
+    const recentPreflightFailures = state.runs?.slice(-6).flatMap(round => (round.simulationActions ?? [])
+      .filter(action => action.receipt?.errorCode === 'preflight_failed')
+      .map(action => ({tool: action.tool, ...projectOperation(action.receipt)}))).slice(-5);
     const objective = probe ? '请将我明确提供的 1 g 碳水记录提交到配置的设备，不要提交其他操作。提交后查询同一命令编号并报告服务器回执。' : config.objective;
     run.text = await executeGoalCycle({
-      invoke: (name, args) => invoke(name, args, run.id + ':' + name),
+      async invoke(name, args) {
+        try { return await invoke(name, args, run.id + ':' + name); }
+        catch (error) {
+          signal.throwIfAborted();
+          return {status: 'failed', unavailable: true, error: errorDetail(error, name,
+            [config.model?.apiKey, config.relay?.aiKey, config.nightscout?.apiToken])};
+        }
+      },
       async turn(prompt) {
         const result = await untilAbort(signal, () => session.run(prompt));
-        if (!result.finalResponse?.trim()) throw Error('Missing model answer');
+        if (!result.finalResponse?.trim()) throw Object.assign(Error('Model returned no final answer.'), {code: 'EMPTY_MODEL_ANSWER'});
         return result.finalResponse;
       },
     }, objective, new Date(run.startedAt), run.reason, {baseUrl: '', deviceId: ''}, config.intervalMinutes,
-    evidence => renderDeviceGoal({evidence, now: new Date(run.startedAt), reason: probe ? '用户请求' : run.reason,
-      objective, intervalMinutes: config.intervalMinutes, mayWrite, previous,
-      patient: config.patient ?? {}, glucose: config.glucose ?? {}}));
+    async evidence => {
+      const snapshot = evidence.snapshot?.snapshotId && !probe
+        ? await snapshotStore.get(evidence.snapshot.snapshotId).catch(() => null) : null;
+      const trendReview = probe ? undefined : goalTrendReview(snapshot, (state.runs ?? []).filter(item => item.id !== run.id));
+      if (trendReview) {
+        run.trendForecast = trendReview.forecast;
+        run.trendChecks = trendReview.checks;
+      }
+      currentFacts = decisionFacts(snapshot, state.observationIndex);
+      run.decisionFacts = currentFacts;
+      if (snapshot) state.observationIndex = observationIndex(snapshot);
+      await save();
+      return renderDeviceGoal({evidence, now: new Date(run.startedAt), reason: probe ? '用户请求' : run.reason,
+        objective, intervalMinutes: config.intervalMinutes, mayWrite, previous, recentPreflightFailures,
+        patient: config.patient ?? {}, glucose: config.glucose ?? {}, trendReview, decisionFacts: currentFacts});
+    });
     if (probe && !probeAccepted) throw Error('Simulator record not accepted');
   } finally {
     run.simulationActions = actions;
@@ -274,19 +336,22 @@ async function main() {
   if (probe && state.runs.length) throw Error('Probe already attempted; never replay');
   upgradeDecisionSession(state);
   let saving = Promise.resolve();
-  const save = () => {
+  const persist = () => {
     const payload = JSON.stringify(state);
     return saving = saving.catch(() => {}).then(() => atomicWrite(file, payload));
   };
   const observe = entry => console.log(JSON.stringify({at: iso(Date.now()), ...entry}));
   const shutdown = new AbortController();
   for (const name of ['SIGINT', 'SIGTERM']) process.once(name, () => shutdown.abort());
+  const save = () => saveDurably(persist, observe, {signal: shutdown.signal});
+  const interrupted = [];
   for (const item of state.runs) if (item.status === 'running') {
     item.status = 'interrupted';
     item.finishedAt = Date.now();
-    observe({event: 'previous_round_interrupted', runId: item.id});
+    interrupted.push(item.id);
   }
   await save();
+  for (const runId of interrupted) observe({event: 'previous_round_interrupted', runId, durable: true});
   observe({event: 'service_ready', intervalMinutes: config.intervalMinutes, nextPeriodicAt: iso(state.nextPeriodicAt), probe});
   while (!shutdown.signal.aborted) {
     const now = Date.now();
@@ -306,13 +371,15 @@ async function main() {
       await runGoal({config, directory, journalDirectory: path.resolve(stateDir, 'action-journal'),
         state, run, signal, save, observe, probe, allowsWrite});
       run.status = 'completed';
-    } catch {
+    } catch (error) {
       run.status = signal.aborted ? 'interrupted' : 'failed';
+      run.error = errorDetail(error, run.stage, [config.model?.apiKey, config.relay?.aiKey, config.nightscout?.apiToken]);
     }
     run.finishedAt = Date.now();
     await save();
     observe({event: 'round_finished', runId: run.id, status: run.status, sessionId: run.sessionId,
       stage: run.stage, nextPeriodicAt: iso(state.nextPeriodicAt), extraAt: state.extraWake && iso(state.extraWake.at)});
+    if (run.error) observe({event: 'round_error', runId: run.id, ...run.error});
     if (probe) return run.status === 'completed' ? 0 : 1;
   }
   return 0;

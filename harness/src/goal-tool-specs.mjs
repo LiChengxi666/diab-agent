@@ -19,5 +19,14 @@ export const goalToolSpecs = [
   {name: 'aaps_get_operation_status', description: 'Read the original operation receipt from the device server. Never resend a command.',
     parameters: {operationId: {type: 'string', required: true}}},
   {name: 'schedule_goal_wake', description: 'Schedule an additional check 15 minutes to 7 days ahead, independent of regular scheduling.',
-    parameters: {at: {type: 'string', required: true}, reason: {type: 'string', required: true}}},
+    parameters: {afterMinutes: {type: 'number', description: 'Preferred: relative delay, 15 to 10080 minutes.'},
+      at: {type: 'string', description: 'Alternative ISO time with timezone; supply exactly one of at or afterMinutes.'}, reason: {type: 'string', required: true}}},
+  {name: 'check_goal_conditions', description: 'Optionally check conditional follow-up plans for conflicting ranges and expiry. Read-only, no memory storage and no device command. Lower priority number wins when ranges overlap. Glucose is mg/dL; rate is mg/dL/min.',
+    parameters: {
+      expiresAt: {type: 'string', required: true}, changeReason: {type: 'string', required: true},
+      conditions: {type: 'array', required: true, items: {type: 'object', additionalProperties: false, properties: {
+        glucoseMin: {type: 'number'}, glucoseMax: {type: 'number'}, rateMin: {type: 'number'}, rateMax: {type: 'number'},
+        priority: {type: 'integer', required: true}, response: {type: 'string', required: true},
+      }}},
+    }},
 ];

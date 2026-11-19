@@ -1,4 +1,5 @@
 import http from 'node:http';
+import {errorDetail} from './goal-errors.mjs';
 import path from 'node:path';
 import {createHash, randomBytes, timingSafeEqual} from 'node:crypto';
 import {execFile} from 'node:child_process';
@@ -168,6 +169,8 @@ export function createGoalConsole({root, accessKey, units = systemUnits, probeRe
       extraWake: active(system.state) ? state.extraWake ?? null : null,
       lastRun: runs.length ? brief(runs[0]) : null,
       ...(detail ? {config: settings, runs: runs.map(run => ({...brief(run), text: run.text ?? '',
+        ...(run.error ? {error: errorDetail({code: run.error.kind, message: run.error.message}, run.error.stage,
+          [config.model?.apiKey, config.relay?.aiKey, config.nightscout?.apiToken])} : {}),
         actions: (run.simulationActions ?? []).map(action => ({tool: action.tool, status: action.receipt?.status,
           operationId: action.receipt?.operationId}))}))} : {})};
   };

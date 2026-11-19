@@ -1,14 +1,17 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {defineTool} from '@deepseek-ai/dsh-tools';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import {createRuntimeTools} from './runtime-tools.mjs';
 import {SnapshotStore} from './snapshot-store.mjs';
 
 export const name = 'sweet-tools';
 export const inject = ['tools'];
 
-export async function readSkillFile(root, relativePath, options={}) {
+const goalSkillRoot = fileURLToPath(new URL('../skills/scheduled-goal/', import.meta.url));
+const goalReferences = new Set(['references/scheduled-trend-review.md', 'references/scheduled-decision-evidence.md']);
+
+async function readSkillText(root, relativePath) {
   if (!root) throw Error('Skill package is not configured');
   if (relativePath !== 'SKILL.md' && !/^references\/[A-Za-z0-9._/-]+\.md$/.test(relativePath)) {
     throw Error('Only SKILL.md and Markdown references are available');
@@ -16,7 +19,17 @@ export async function readSkillFile(root, relativePath, options={}) {
   const base = await fs.realpath(root);
   const target = await fs.realpath(path.resolve(base, relativePath));
   if (!target.startsWith(base + path.sep)) throw Error('Path escapes the skill package');
-  const text = await fs.readFile(target, 'utf8');
+  return fs.readFile(target, 'utf8');
+}
+
+export async function readSkillFile(root, relativePath, options={}, scheduled=false) {
+  let text = await readSkillText(scheduled && goalReferences.has(relativePath) ? goalSkillRoot : root, relativePath);
+  if (scheduled && relativePath === 'SKILL.md') {
+    const supplement = await readSkillText(goalSkillRoot, 'SKILL.md');
+    const endOfFrontmatter = text.indexOf('\n---\n', 4);
+    const at = text.startsWith('---\n') && endOfFrontmatter !== -1 ? endOfFrontmatter + 5 : 0;
+    text = text.slice(0, at) + '\n' + supplement + '\n' + text.slice(at);
+  }
   const offset=options.offset??0,limit=options.limit??24000;
   if(!Number.isInteger(offset)||offset<0||!Number.isInteger(limit)||limit<1||limit>48000)throw Error('Invalid reference offset/limit');
   const excerpt=text.slice(offset,offset+limit);
@@ -29,7 +42,7 @@ export async function apply(ctx) {
     description: 'Read the complete blood-glucose-management SKILL.md or a reference Markdown file named by that skill. Start with SKILL.md. No access to files outside this skill.',
     parameters: {path: {type: 'string', required: true, description: 'SKILL.md or references/<file>.md'},offset:{type:'integer',description:'Character offset, default 0'},limit:{type:'integer',description:'Maximum characters, default 24000, up to 48000'}},
     output: {schema: {type: 'string'}, render: (_args, text) => [{type: 'text', text}]},
-    execute: args => readSkillFile(process.env.SWEET_SKILL_ROOT, args.path,args),
+    execute: args => readSkillFile(process.env.SWEET_SKILL_ROOT, args.path,args, Boolean(process.env.SWEET_GOAL_SOCKET)),
   }));
   if(process.env.SWEET_RUNTIME_MODULE){
     const module=await import(pathToFileURL(process.env.SWEET_RUNTIME_MODULE).href);

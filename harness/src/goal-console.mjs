@@ -15,7 +15,9 @@ const exec = promisify(execFile);
 const WEB = fileURLToPath(new URL('../goal-console/', import.meta.url));
 const ID = /^(?:legacy|[a-f0-9]{32})$/;
 const SESSION = 'sweet_goal_console';
-const SESSION_MAX_AGE = 10 * 365 * 24 * 3600;
+// Browsers cap persistent cookies at about 400 days. Refresh this cookie on
+// every authenticated API request while the server-side token remains valid.
+const SESSION_MAX_AGE = 400 * 24 * 3600;
 const HASH = value => createHash('sha256').update(value).digest();
 const fail = (status, message) => { throw Object.assign(Error(message), {status}); };
 const active = value => ['active', 'activating', 'reloading', 'deactivating'].includes(value);
@@ -301,6 +303,7 @@ export function createGoalConsole({root, accessKey, units = systemUnits, probeRe
         return send(200, {ok: true});
       }
       if (!sessions.has(sessionHash)) fail(401, '请登录工作台');
+      res.setHeader('Set-Cookie', `${cookieName}=${cookie}; ${cookieAttrs}; Max-Age=${SESSION_MAX_AGE}`);
       if (method === 'POST' && route === '/api/logout') {
         sessions.delete(sessionHash);
         await persistSessions();

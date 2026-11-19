@@ -71,10 +71,11 @@ test('private console imports legacy, creates, renames, isolates processes and m
   assert.equal((await post('login', {key: accessKey}, {origin: 'http://evil.example'})).status, 403);
   const login = await post('login', {key: accessKey});
   assert.equal(login.status, 200);
-  assert.match(login.headers.get('set-cookie'), /Max-Age=315360000/);
+  assert.match(login.headers.get('set-cookie'), /Max-Age=34560000/);
   const cookie = login.headers.get('set-cookie').split(';')[0];
   const get = route => fetch(origin + '/api/' + route, {headers: {Cookie: cookie}});
   const current = await (await get('agents/legacy')).json();
+  assert.match((await get('agents/legacy')).headers.get('set-cookie'), /Max-Age=34560000/);
   assert.equal(current.runs[0].text, 'sensitive result');
   assert.equal(current.runs[0].error.kind, 'INVALID_WAKE');
   assert.match(current.runs[0].error.message, /Invalid wake/);

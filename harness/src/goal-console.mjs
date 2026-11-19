@@ -15,6 +15,7 @@ const exec = promisify(execFile);
 const WEB = fileURLToPath(new URL('../goal-console/', import.meta.url));
 const ID = /^(?:legacy|[a-f0-9]{32})$/;
 const SESSION = 'sweet_goal_console';
+const SESSION_MAX_AGE = 10 * 365 * 24 * 3600;
 const HASH = value => createHash('sha256').update(value).digest();
 const fail = (status, message) => { throw Object.assign(Error(message), {status}); };
 const active = value => ['active', 'activating', 'reloading', 'deactivating'].includes(value);
@@ -107,6 +108,21 @@ export function createGoalConsole({root, accessKey, units = systemUnits, probeRe
   if (typeof accessKey !== 'string' || !/^[a-f0-9]{64}$/.test(accessKey)) throw Error('Invalid console access key');
   const keyHash = HASH(accessKey);
   const sessions = new Map();
+  const sessionFile = path.join(root, 'console-sessions.json');
+  let sessionStore = Promise.resolve();
+  const loadSessions = async () => {
+    const rows = await readJSON(sessionFile, []);
+    if (!Array.isArray(rows)) fail(503, '登录状态存储格式无效');
+    for (const row of rows.slice(-20)) {
+      if (typeof row === 'string' && /^[a-f0-9]{64}$/.test(row)) sessions.set(row, true);
+      else if (row && /^[a-f0-9]{64}$/.test(row.tokenHash)) sessions.set(row.tokenHash, true);
+    }
+  };
+  const persistSessions = () => {
+    const rows = [...sessions.keys()].slice(-20).map(tokenHash => ({tokenHash}));
+    return sessionStore = sessionStore.catch(() => {}).then(() => atomicWrite(sessionFile, JSON.stringify(rows) + '\n'));
+  };
+  const sessionsReady = loadSessions();
   const registry = path.join(root, 'instances');
   const loadBindings = async () => {
     try {return await readWriteBindings(path.join(root, 'relay-write-bindings.json'));}
@@ -262,8 +278,9 @@ export function createGoalConsole({root, accessKey, units = systemUnits, probeRe
         fail(403, '请求来源无法验证');
       }
       const now = Date.now();
-      for (const [token, expires] of sessions) if (expires <= now) sessions.delete(token);
+      await sessionsReady;
       const cookie = (req.headers.cookie ?? '').split(';').map(part => part.trim()).find(part => part.startsWith(cookieName + '='))?.split('=')[1];
+      const sessionHash = cookie && HASH(cookie).toString('hex');
       if (method === 'POST' && route === '/api/login') {
         for (const [ip, record] of failedLogins) if (record.until <= now) failedLogins.delete(ip);
         const ip = isPublic ? String(req.headers['cf-connecting-ip'] ?? 'public').slice(0, 64) : 'local';
@@ -278,18 +295,20 @@ export function createGoalConsole({root, accessKey, units = systemUnits, probeRe
         failedLogins.delete(ip);
         if (sessions.size >= 20) sessions.delete(sessions.keys().next().value);
         const token = randomBytes(32).toString('hex');
-        sessions.set(token, now + 8 * 3600000);
-        res.setHeader('Set-Cookie', `${cookieName}=${token}; ${cookieAttrs}; Max-Age=28800`);
+        sessions.set(HASH(token).toString('hex'), true);
+        await persistSessions();
+        res.setHeader('Set-Cookie', `${cookieName}=${token}; ${cookieAttrs}; Max-Age=${SESSION_MAX_AGE}`);
         return send(200, {ok: true});
       }
-      if (!sessions.has(cookie)) fail(401, '请登录工作台');
+      if (!sessions.has(sessionHash)) fail(401, '请登录工作台');
       if (method === 'POST' && route === '/api/logout') {
-        sessions.delete(cookie);
+        sessions.delete(sessionHash);
+        await persistSessions();
         res.setHeader('Set-Cookie', `${cookieName}=; ${cookieAttrs}; Max-Age=0`);
         return send(200, {ok: true});
       }
       if (method === 'GET' && route === '/api/agents/live') {
-        if (!live.subscribe(res, () => (sessions.get(cookie) ?? 0) > Date.now())) fail(503, '实时连接已满');
+        if (!live.subscribe(res, () => sessions.has(sessionHash))) fail(503, '实时连接已满');
         return;
       }
       if (method === 'GET' && route === '/api/agents') return send(200, await listAgents());

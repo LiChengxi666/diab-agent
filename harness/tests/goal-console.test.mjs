@@ -71,6 +71,7 @@ test('private console imports legacy, creates, renames, isolates processes and m
   assert.equal((await post('login', {key: accessKey}, {origin: 'http://evil.example'})).status, 403);
   const login = await post('login', {key: accessKey});
   assert.equal(login.status, 200);
+  assert.match(login.headers.get('set-cookie'), /Max-Age=315360000/);
   const cookie = login.headers.get('set-cookie').split(';')[0];
   const get = route => fetch(origin + '/api/' + route, {headers: {Cookie: cookie}});
   const current = await (await get('agents/legacy')).json();
@@ -119,6 +120,28 @@ test('private console imports legacy, creates, renames, isolates processes and m
   assert.equal((await switched.json()).config.relay.mode, 'write');
   await updateWriteBinding(allowlist, 'revoke', moved);
   assert.equal((await (await get('agents/'+id)).json()).config.relay.mode, 'read');
+});
+
+test('console login persists across a server restart until explicit logout', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'sweet-console-session-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const make = () => createGoalConsole({root, accessKey, units: {status: async () => ({state: 'inactive'})}});
+  const first = make(); first.listen(0, '127.0.0.1'); await once(first, 'listening');
+  const origin = 'http://127.0.0.1:' + first.address().port;
+  const login = await fetch(origin + '/api/login', {method: 'POST', headers: {
+    Origin: origin, 'X-Sweet-Console': '1', 'Content-Type': 'application/json'}, body: JSON.stringify({key: accessKey})});
+  assert.equal(login.status, 200);
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  await new Promise(resolve => first.close(resolve));
+  const second = make(); second.listen(0, '127.0.0.1'); await once(second, 'listening');
+  t.after(() => new Promise(resolve => second.close(resolve)));
+  const origin2 = 'http://127.0.0.1:' + second.address().port;
+  const authorized = await fetch(origin2 + '/api/agents', {headers: {Cookie: cookie}});
+  assert.equal(authorized.status, 200);
+  const logout = await fetch(origin2 + '/api/logout', {method: 'POST', headers: {
+    Origin: origin2, 'X-Sweet-Console': '1', Cookie: cookie}});
+  assert.equal(logout.status, 200);
+  assert.equal((await fetch(origin2 + '/api/agents', {headers: {Cookie: cookie}})).status, 401);
 });
 
 test('prefixed HTTPS endpoint requires auth and same-origin mutation with a scoped secure cookie', async t => {

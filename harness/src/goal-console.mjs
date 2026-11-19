@@ -15,9 +15,10 @@ const exec = promisify(execFile);
 const WEB = fileURLToPath(new URL('../goal-console/', import.meta.url));
 const ID = /^(?:legacy|[a-f0-9]{32})$/;
 const SESSION = 'sweet_goal_console';
-// Browsers cap persistent cookies at about 400 days. Refresh this cookie on
-// every authenticated API request while the server-side token remains valid.
-const SESSION_MAX_AGE = 400 * 24 * 3600;
+// The server-side session has no expiry. Use the largest broadly supported
+// persistent-cookie lifetime and refresh it on every authenticated request;
+// browsers that apply a shorter cap still receive a fresh cookie when opened.
+const SESSION_MAX_AGE = 2147483647;
 const HASH = value => createHash('sha256').update(value).digest();
 const fail = (status, message) => { throw Object.assign(Error(message), {status}); };
 const active = value => ['active', 'activating', 'reloading', 'deactivating'].includes(value);

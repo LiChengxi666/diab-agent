@@ -418,11 +418,12 @@ for (const name of ['relayUrl', 'deviceId']) field(name).addEventListener('input
 $('copy-write-approval').onclick = async () => {
   const entry = draftBinding();
   if (!entry || $('copy-write-approval').disabled) return;
-  const command = 'cd "$HOME/apps/sweet-goal-service/harness" && "$HOME/.local/bin/node" src/goal-relay-allowlist.mjs approve ' +
+  const remote = 'cd "$HOME/apps/sweet-goal-service/harness" && "$HOME/.local/bin/node" src/goal-relay-allowlist.mjs approve ' +
     shellQuote(entry.baseUrl) + ' ' + shellQuote(entry.deviceId) + ' --verified-record-only';
+  const command = 'ssh rtx38 ' + shellQuote(remote);
   try {
     await navigator.clipboard.writeText(command);
-    $('write-binding-result').textContent = '命令已复制。请用部署账号登录服务器执行，然后刷新。';
+    $('write-binding-result').textContent = '命令已复制。执行后点刷新，再保存并测试中转站。';
   } catch { $('write-binding-result').textContent = command; }
 };
 for (const name of ['modelUrl', 'modelKey']) field(name).addEventListener('input', () => {

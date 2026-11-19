@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
 import {AsyncLocalStorage} from 'node:async_hooks';
-import {mkdir, mkdtemp, readFile, readdir, rm} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, readdir, rm, stat} from 'node:fs/promises';
 import {pathToFileURL, fileURLToPath} from 'node:url';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {createSweetSession} from './session.mjs';

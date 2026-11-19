@@ -25,6 +25,55 @@ const freshness = (at, now) => {
   return now - time > 300000 ? 'stale' : 'recent';
 };
 const nightscoutScope = {source: 'nightscout', evidenceScope: 'patient_observations_only'};
+const PROMPT_ROW_LIMIT = 72;
+
+// Keep the complete snapshot for deterministic analysis, but bound the copy
+// appended to the recurring model session to its most recent rows.
+function promptRows(rows, limit = PROMPT_ROW_LIMIT) {
+  if (!Array.isArray(rows) || rows.length <= limit) return rows;
+  return rows.slice(-limit);
+}
+
+function promptSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return snapshot;
+  const entries = Array.isArray(snapshot.entries) ? snapshot.entries : null;
+  const treatments = Array.isArray(snapshot.treatments) ? snapshot.treatments : null;
+  return {
+    ...snapshot,
+    ...(entries ? {entries: promptRows(entries)} : {}),
+    ...(treatments ? {treatments: promptRows(treatments)} : {}),
+    promptDataScope: {
+      rawSnapshotRetained: true,
+      rowsShown: 'most_recent',
+      entriesTotal: entries?.length ?? null,
+      entriesShown: entries ? Math.min(entries.length, PROMPT_ROW_LIMIT) : null,
+      treatmentsTotal: treatments?.length ?? null,
+      treatmentsShown: treatments ? Math.min(treatments.length, PROMPT_ROW_LIMIT) : null,
+      omittedRowsAreNotEvidenceOfAbsence: true,
+    },
+  };
+}
+
+function promptHistory(history) {
+  if (!history || typeof history !== 'object' || Array.isArray(history)) return history;
+  const data = history.data;
+  if (!data || typeof data !== 'object' || !Array.isArray(data.treatments)) return history;
+  return {
+    ...history,
+    data: {
+      ...data,
+      treatments: promptRows(data.treatments),
+      promptDataScope: {
+        rawHistoryRetained: true,
+        rowsShown: 'most_recent',
+        treatmentsTotal: data.treatments.length,
+        treatmentsShown: Math.min(data.treatments.length, PROMPT_ROW_LIMIT),
+        omittedRowsAreNotEvidenceOfAbsence: true,
+      },
+    },
+  };
+}
+
 function projectNightscout(result) {
   const {deviceStatus, ...data} = result;
   return {...data, ...nightscoutScope,
@@ -97,9 +146,9 @@ export function renderDeviceGoal({evidence, now, reason, objective, intervalMinu
   const {snapshot, aapsHistory, pump, weeklyAnalysis, currentAnalysis} = evidence;
   const scopedEvidence = {
     configuredDevice: {source: 'aaps_relay', status: pump,
-      history: aapsHistory?.source === 'aaps_relay' ? aapsHistory : {status: 'unavailable'}},
-    nightscoutPatient: {source: 'nightscout', snapshot, weeklyAnalysis, currentAnalysis, trendReview,
-      fallbackTreatmentHistory: aapsHistory?.source === 'nightscout' ? aapsHistory : undefined},
+      history: aapsHistory?.source === 'aaps_relay' ? promptHistory(aapsHistory) : {status: 'unavailable'}},
+    nightscoutPatient: {source: 'nightscout', snapshot: promptSnapshot(snapshot), weeklyAnalysis, currentAnalysis, trendReview,
+      fallbackTreatmentHistory: aapsHistory?.source === 'nightscout' ? promptHistory(aapsHistory) : undefined},
   };
   const operation = mayWrite
     ? '需要操作且参数有当前证据或有效协议支持时，直接使用 aaps_record_carbs、aaps_bolus、aaps_temp_basal_absolute、aaps_temp_basal_percent 或 aaps_cancel_temp_basal 将确切动作提交到已配置的设备。持续目标已启用设备工具，无需为每次已获授权的提交等待聊天确认。不要为了展示流程而操作，也不要因设备只返回接收回执而跳过本应提交的动作。'

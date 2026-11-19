@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
 import {AsyncLocalStorage} from 'node:async_hooks';
-import {mkdir, mkdtemp, readFile, rm, stat} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, readdir, rm} from 'node:fs/promises';
 import {pathToFileURL, fileURLToPath} from 'node:url';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {createSweetSession} from './session.mjs';
@@ -24,7 +24,58 @@ import {AapsRelayClient, createGoalSimulationActions, executeGoalCycle, goalTool
 const skillRoot = fileURLToPath(new URL('../skill-source/skills/blood-glucose-management/', import.meta.url));
 const operationQuery = 'aaps_get_operation_status';
 const relayTool = new AsyncLocalStorage();
+export const MAX_RESUMABLE_USER_MESSAGES = 64;
+export const MAX_RESUMABLE_USER_TEXT_BYTES = 4 * 1024 * 1024;
 const iso = at => new Date(at).toISOString();
+
+function textBytes(value) {
+  if (typeof value === 'string') return Buffer.byteLength(value, 'utf8');
+  if (Array.isArray(value)) return value.reduce((total, item) => total + textBytes(item), 0);
+  if (!value || typeof value !== 'object') return 0;
+  if (typeof value.text === 'string') return Buffer.byteLength(value.text, 'utf8');
+  return 0;
+}
+
+// A persistent goal keeps its logical state and action journal independently
+// from the SDK conversation. Once the model-visible user context becomes too
+// large for the configured gateway, start a fresh physical session while
+// preserving that durable goal state. Tool results and assistant output may be
+// large without increasing the user context budget by themselves.
+export async function sessionHistoryWithinBudget(home, sessionId,
+  maxUserMessages = MAX_RESUMABLE_USER_MESSAGES,
+  maxUserTextBytes = MAX_RESUMABLE_USER_TEXT_BYTES) {
+  if (typeof sessionId !== 'string' || !sessionId) return false;
+  const target = sessionId.startsWith('session-') ? sessionId : 'session-' + sessionId;
+  async function find(dir) {
+    let entries;
+    try { entries = await readdir(dir, {withFileTypes: true}); }
+    catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+    for (const entry of entries) {
+      const current = path.join(dir, entry.name);
+      if (entry.isDirectory() && entry.name === target) {
+        let text;
+        try { text = await readFile(path.join(current, 'session.v4.jsonl'), 'utf8'); }
+        catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+        let userMessages = 0;
+        let userTextBytes = 0;
+        for (const line of text.split('\n')) {
+          if (!line.trim()) continue;
+          let event;
+          try { event = JSON.parse(line); }
+          catch { return false; }
+          if (event?.type !== 'user/message') continue;
+          userMessages += 1;
+          userTextBytes += textBytes(event.data?.message?.content ?? event.data?.content);
+          if (userMessages > maxUserMessages || userTextBytes > maxUserTextBytes) return false;
+        }
+        return true;
+      }
+      if (entry.isDirectory() && await find(current)) return true;
+    }
+    return false;
+  }
+  return find(home);
+}
 
 async function untilAbort(signal, start) {
   signal.throwIfAborted();
@@ -222,10 +273,18 @@ export async function runGoal({config, directory, journalDirectory = path.join(d
       if (isGoalAction(name)) observe({event: 'model_tool_call', runId: run.id, tool: name, callId});
       return invoke(name, args, callId);
     }, [config.model?.apiKey, config.relay?.aiKey, config.nightscout?.apiToken]);
-    harness = createSweetSession({model: config.model, skillRoot, home: path.join(directory, 'dsh'),
-      resumeSessionId: state.sessionId, goalSocket: bridge.socket, goalWrite: mayWrite});
+    const dshHome = path.join(directory, 'dsh');
+    const priorSessionId = state.sessionId;
+    const resumeSessionId = await sessionHistoryWithinBudget(dshHome, priorSessionId)
+      ? priorSessionId : undefined;
+    if (priorSessionId && !resumeSessionId) {
+      run.sessionRollover = {reason: 'session_history_over_budget'};
+      observe({event: 'goal_session_rollover', runId: run.id, reason: 'session_history_over_budget'});
+    }
+    harness = createSweetSession({model: config.model, skillRoot, home: dshHome,
+      resumeSessionId, goalSocket: bridge.socket, goalWrite: mayWrite});
     await untilAbort(signal, () => harness.start());
-    session = state.sessionId ? harness.session(state.sessionId) : harness.session();
+    session = resumeSessionId ? harness.session(resumeSessionId) : harness.session();
     state.sessionId = session.id;
     run.sessionId = session.id;
     await save();

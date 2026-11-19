@@ -1,13 +1,48 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {takeDue, scopedRelayRequest, validateConfig, goalWake} from '../src/goal-service.mjs';
+import {MAX_RESUMABLE_USER_MESSAGES, MAX_RESUMABLE_USER_TEXT_BYTES, sessionHistoryWithinBudget, takeDue, scopedRelayRequest, validateConfig, goalWake} from '../src/goal-service.mjs';
 import {DEFAULT_DEVICE_OBJECTIVE, projectDeviceEvidence, projectOperation, renderDeviceGoal, upgradeDecisionSession} from '../src/goal-device-policy.mjs';
 import {goalToolSpecs, isGoalAction} from '../src/goal-tool-specs.mjs';
+import {mkdtemp, mkdir, rm, writeFile} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 
 const baseUrl = 'https://relay.example/simulation';
 const deviceId = 'fixture-virtual-device';
 const relay = {baseUrl, deviceId, aiKey: 'fixture'};
 const device = baseUrl + '/api/v1/device/' + deviceId;
+
+test('large tool logs alone do not force a physical session rollover', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'diab-session-budget-'));
+  t.after(() => rm(home, {recursive: true, force: true}));
+  const sessionDir = path.join(home, 'sessions', 'fixture', 'session-old-session');
+  await mkdir(sessionDir, {recursive: true});
+  const header = JSON.stringify({type: 'session', version: 4, id: 'old-session', createdAt: 0});
+  const toolResult = JSON.stringify({type: 'tool/result', data: {message: {content: [{type: 'text', text: 'x'.repeat(32 * 1024 * 1024)}]}}});
+  const user = JSON.stringify({type: 'user/message', data: {message: {content: [{type: 'text', text: 'periodic check'}]}}});
+  await writeFile(path.join(sessionDir, 'session.v4.jsonl'), [header, toolResult, user].join('\n') + '\n');
+  assert.equal(await sessionHistoryWithinBudget(home, 'old-session'), true);
+});
+
+test('accumulated user context triggers rollover independently of raw log size', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'diab-session-budget-'));
+  t.after(() => rm(home, {recursive: true, force: true}));
+  const sessionDir = path.join(home, 'sessions', 'fixture', 'session-old-session');
+  await mkdir(sessionDir, {recursive: true});
+  const header = JSON.stringify({type: 'session', version: 4, id: 'old-session', createdAt: 0});
+  const user = text => JSON.stringify({type: 'user/message', data: {message: {content: [{type: 'text', text}]}}});
+  const messages = Array.from({length: MAX_RESUMABLE_USER_MESSAGES}, () => user('periodic check'));
+  await writeFile(path.join(sessionDir, 'session.v4.jsonl'), [header, ...messages].join('\n') + '\n');
+  assert.equal(await sessionHistoryWithinBudget(home, 'old-session'), true);
+  messages.push(user('x'));
+  await writeFile(path.join(sessionDir, 'session.v4.jsonl'), [header, ...messages].join('\n') + '\n');
+  assert.equal(await sessionHistoryWithinBudget(home, 'old-session'), false);
+  await writeFile(path.join(sessionDir, 'session.v4.jsonl'), [header, user('x'.repeat(MAX_RESUMABLE_USER_TEXT_BYTES))].join('\n') + '\n');
+  assert.equal(await sessionHistoryWithinBudget(home, 'old-session'), true);
+  await writeFile(path.join(sessionDir, 'session.v4.jsonl'), [header, user('x'.repeat(MAX_RESUMABLE_USER_TEXT_BYTES + 1))].join('\n') + '\n');
+  assert.equal(await sessionHistoryWithinBudget(home, 'old-session'), false);
+  assert.equal(await sessionHistoryWithinBudget(home, 'missing-session'), false);
+});
 
 test('late wake skips missed slots and combines simultaneous extra checks', () => {
   const state = {nextPeriodicAt: 1000, extraWake: {at: 1250}};
@@ -45,6 +80,24 @@ test('models see ordinary AAPS commands, source separation and acceptance rather
   const actions = goalToolSpecs.filter(tool => isGoalAction(tool.name));
   assert.equal(actions.length, 6);
   assert.doesNotMatch(JSON.stringify(actions), /isolation|simulat|virtual/);
+});
+
+test('recurring goal prompts bound raw history while retaining recent evidence and scope', () => {
+  const entries = Array.from({length: 200}, (_, index) => ({date: index, sgv: index, note: 'entry-' + index}));
+  const treatments = Array.from({length: 180}, (_, index) => ({created_at: index, carbs: index, note: 'treatment-' + index}));
+  const prompt = renderDeviceGoal({evidence: {
+    snapshot: {entries, treatments, asOf: '2026-11-19T00:00:00.000Z', rangeStart: '2026-11-12T00:00:00.000Z'},
+    aapsHistory: {source: 'aaps_relay', data: {treatments}}, pump: {status: 'succeeded'},
+  }, now: new Date(0), reason: 'periodic', objective: 'fixture', intervalMinutes: 5, mayWrite: true, previous: []});
+  const {evidence} = JSON.parse(prompt.split('\n').find(line => line.startsWith('{"evidence":')));
+  assert.equal(evidence.nightscoutPatient.snapshot.entries.length, 72);
+  assert.equal(evidence.nightscoutPatient.snapshot.entries.at(-1).note, 'entry-199');
+  assert.equal(evidence.nightscoutPatient.snapshot.promptDataScope.entriesTotal, 200);
+  assert.equal(evidence.nightscoutPatient.snapshot.promptDataScope.entriesShown, 72);
+  assert.equal(evidence.configuredDevice.history.data.treatments.length, 72);
+  assert.equal(evidence.configuredDevice.history.data.treatments.at(-1).note, 'treatment-179');
+  assert.equal(evidence.configuredDevice.history.data.promptDataScope.treatmentsTotal, 180);
+  assert.ok(prompt.length < 50000);
 });
 
 test('preflight failures keep the specific reason and explicitly distinguish non-submission', () => {

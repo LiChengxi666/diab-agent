@@ -24,8 +24,8 @@ import {AapsRelayClient, createGoalSimulationActions, executeGoalCycle, goalTool
 const skillRoot = fileURLToPath(new URL('../skill-source/skills/blood-glucose-management/', import.meta.url));
 const operationQuery = 'aaps_get_operation_status';
 const relayTool = new AsyncLocalStorage();
-export const MAX_RESUMABLE_USER_MESSAGES = 64;
-export const MAX_RESUMABLE_USER_TEXT_BYTES = 4 * 1024 * 1024;
+export const MAX_RESUMABLE_USER_MESSAGES = 32;
+export const MAX_RESUMABLE_USER_TEXT_BYTES = 128 * 1024;
 const iso = at => new Date(at).toISOString();
 
 function textBytes(value) {

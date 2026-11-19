@@ -87,7 +87,7 @@ test('recurring goal prompts bound raw history while retaining recent evidence a
   const treatments = Array.from({length: 180}, (_, index) => ({created_at: index, carbs: index, note: 'treatment-' + index}));
   const prompt = renderDeviceGoal({evidence: {
     snapshot: {entries, treatments, asOf: '2026-11-19T00:00:00.000Z', rangeStart: '2026-11-12T00:00:00.000Z'},
-    aapsHistory: {source: 'aaps_relay', data: {treatments}}, pump: {status: 'succeeded'},
+    aapsHistory: {source: 'aaps_relay', data: {entries, treatments}}, pump: {status: 'succeeded'},
   }, now: new Date(0), reason: 'periodic', objective: 'fixture', intervalMinutes: 5, mayWrite: true, previous: []});
   const {evidence} = JSON.parse(prompt.split('\n').find(line => line.startsWith('{"evidence":')));
   assert.equal(evidence.nightscoutPatient.snapshot.entries.length, 72);
@@ -96,6 +96,9 @@ test('recurring goal prompts bound raw history while retaining recent evidence a
   assert.equal(evidence.nightscoutPatient.snapshot.promptDataScope.entriesShown, 72);
   assert.equal(evidence.configuredDevice.history.data.treatments.length, 72);
   assert.equal(evidence.configuredDevice.history.data.treatments.at(-1).note, 'treatment-179');
+  assert.equal(evidence.configuredDevice.history.data.entries.length, 72);
+  assert.equal(evidence.configuredDevice.history.data.entries.at(-1).note, 'entry-199');
+  assert.equal(evidence.configuredDevice.history.data.promptDataScope.entriesTotal, 200);
   assert.equal(evidence.configuredDevice.history.data.promptDataScope.treatmentsTotal, 180);
   assert.ok(prompt.length < 50000);
 });

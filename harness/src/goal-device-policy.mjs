@@ -57,17 +57,23 @@ function promptSnapshot(snapshot) {
 function promptHistory(history) {
   if (!history || typeof history !== 'object' || Array.isArray(history)) return history;
   const data = history.data;
-  if (!data || typeof data !== 'object' || !Array.isArray(data.treatments)) return history;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return history;
+  const entries = Array.isArray(data.entries) ? data.entries : null;
+  const treatments = Array.isArray(data.treatments) ? data.treatments : null;
+  if (!entries && !treatments) return history;
   return {
     ...history,
     data: {
       ...data,
-      treatments: promptRows(data.treatments),
+      ...(entries ? {entries: promptRows(entries)} : {}),
+      ...(treatments ? {treatments: promptRows(treatments)} : {}),
       promptDataScope: {
         rawHistoryRetained: true,
         rowsShown: 'most_recent',
-        treatmentsTotal: data.treatments.length,
-        treatmentsShown: Math.min(data.treatments.length, PROMPT_ROW_LIMIT),
+        entriesTotal: entries?.length ?? null,
+        entriesShown: entries ? Math.min(entries.length, PROMPT_ROW_LIMIT) : null,
+        treatmentsTotal: treatments?.length ?? null,
+        treatmentsShown: treatments ? Math.min(treatments.length, PROMPT_ROW_LIMIT) : null,
         omittedRowsAreNotEvidenceOfAbsence: true,
       },
     },

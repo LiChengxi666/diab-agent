@@ -640,3 +640,10 @@ IOB/COB freshness 仍未核验，后续继续只读监控其状态和血糖变�
 `executionVerified=false` 且 `status=accepted`；没有终态证明，也没有证据确认名义时长结束后
 基础率已恢复。23:08Z 仍只读观察，并安排 23:39Z 定向复查。loop disabled、实时基础率未报、
 IOB/COB freshness unknown 的状态未变。
+
+23:11–23:39Z 轮次继续无新治疗写入。例行轮次只查询原 operation；23:39Z 定向复查没有重复
+查询或排新唤醒。NS 最新读数回到窄幅平台/缓慢下行，模型撤回此前的持续上升或单向下降说法；
+近期斜率预测仍有较大误差。原 0% 临时基础率请求仍只有 `accepted` 与虚拟泵返回“已设置”的
+摘要，`executionVerified=false`，且本轮没有新的终态查询证据。没有证据证明该请求到期后基础率
+恢复；Agent 未据时长推断恢复状态，也没有补发、取消或替代操作。AAPS 当前基础率和 IOB/COB
+仍不可核验。

@@ -142,7 +142,7 @@ export function scopedRelayRequest(runId, config, signal, observe, fetcher = fet
     for (const key of ['Content-Type', 'X-Request-ID']) if (typeof headers[key] === 'string') limited[key] = headers[key];
     if (method === 'POST') {
       const tool = relayTool.getStore();
-      if (!isWriteMode(config) || !isGoalAction(tool) || tool === operationQuery || !await allowsWrite(config)) throw Error('Unapproved command submission');
+      if (!isGoalAction(tool) || tool === operationQuery || !await allowsWrite(config)) throw Error('Unapproved command submission');
       signal.throwIfAborted();
       const command = JSON.parse(body);
       // Do not match the older software consumer's dispatch namespace.
@@ -194,7 +194,8 @@ async function openToolBridge(invoke, secrets) {
 export async function runGoal({config, directory, journalDirectory = path.join(directory, 'action-journal'), state, run, signal,
   save, observe, probe, allowsWrite = denyRelayWrite}) {
   let runtime, harness, bridge, simulator, unbind, session, tools;
-  const mayWrite = isWriteMode(config.relay) && await allowsWrite(config.relay);
+  const mayWrite = Boolean(config.relay) && await allowsWrite(config.relay);
+  const relayConfig = config.relay ? {...config.relay, mode: mayWrite ? 'write' : 'read'} : null;
   const calls = new Set(goalToolSpecs.map(spec => spec.name));
   const actions = [];
   const pending = new Set();
@@ -288,7 +289,6 @@ export async function runGoal({config, directory, journalDirectory = path.join(d
     state.sessionId = session.id;
     run.sessionId = session.id;
     await save();
-    const relayConfig = config.relay;
     if (relayConfig) unbind = bindGoalPlatform({journal: journalDirectory,
       request: scopedRelayRequest(run.id, relayConfig, signal, relayAudit, fetch, allowsWrite)});
     const relay = relayConfig ? new AapsRelayClient(relayConfig, simulationTransport(run.id, relayConfig)) : undefined;

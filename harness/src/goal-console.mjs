@@ -132,8 +132,8 @@ export function createGoalConsole({root, accessKey, units = systemUnits, probeRe
     catch {fail(503, '写入白名单暂时无法读取，不能启用写入权限');}
   };
   const permits = bindings => relay => permitsBinding(bindings, relay);
-  const effectiveConfig = (config, bindings) => isWriteMode(config.relay) && !permitsBinding(bindings, config.relay)
-    ? {...config, relay: {...config.relay, mode: 'read'}} : config;
+  const effectiveConfig = (config, bindings) => config.relay
+    ? {...config, relay: {...config.relay, mode: permitsBinding(bindings, config.relay) ? 'write' : 'read'}} : config;
   const files = id => {
     if (!ID.test(id)) fail(404, 'Agent 不存在');
     const dir = id === 'legacy' ? root : path.join(registry, id);
@@ -216,10 +216,11 @@ export function createGoalConsole({root, accessKey, units = systemUnits, probeRe
   };
   const reserveSimulator = async (id, config) => {
     if (!isWriteMode(config.relay)) return;
+    const bindings = await loadBindings();
     if (await journalBlocked(files(id), config.relay, true)) fail(409, '此 Agent 的旧操作日志里有未核对回执，不能安全恢复写入');
     for (const other of await ids()) if (id !== other) {
       const {config: existing, meta, info} = await get(other);
-      if (isWriteMode(existing.relay) && existing.relay.baseUrl === config.relay.baseUrl &&
+      if (existing.relay && permitsBinding(bindings, existing.relay) && existing.relay.baseUrl === config.relay.baseUrl &&
           existing.relay.deviceId === config.relay.deviceId) {
         const status = await units.status(other);
         if (active(status.state) || status.enabled) fail(409, '此虚拟设备已有写入进程：' + meta.name);

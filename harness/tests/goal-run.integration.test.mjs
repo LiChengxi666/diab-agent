@@ -7,7 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import {runGoal} from '../src/goal-service.mjs';
 
-for (const mode of ['read', 'write']) test(`scheduled Harness separates conflicting NS and relay data with ${mode} permissions`, {timeout: 90000}, async t => {
+for (const mode of ['read', 'write']) test(`scheduled Harness derives write tools from allowlist even when saved as ${mode}`, {timeout: 90000}, async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'diab-goal-run-'));
   const {snapshot} = JSON.parse(await readFile(new URL(
     '../skill-source/skills/blood-glucose-management/runtime/tests/fixtures/source-app-golden.json', import.meta.url,
@@ -108,8 +108,8 @@ for (const mode of ['read', 'write']) test(`scheduled Harness separates conflict
   const advertised = modelRequests[0].tools.map(tool => tool.function.name);
   assert.ok(advertised.includes('read_glucose_skill'));
   assert.ok(advertised.includes('run_simulation'));
-  assert.equal(advertised.includes('aaps_bolus'), mode === 'write');
-  assert.equal(advertised.includes('aaps_record_carbs'), mode === 'write');
+  assert.equal(advertised.includes('aaps_bolus'), true);
+  assert.equal(advertised.includes('aaps_record_carbs'), true);
   const messages = modelRequests.at(-1).messages;
   const content = message => typeof message.content === 'string' ? message.content : message.content[0].text;
   const prompt = content(messages.find(message => message.role === 'user'));

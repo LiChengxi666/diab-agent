@@ -75,12 +75,15 @@ test('models see accepted requests separately from device-reported terminal succ
     objective: DEFAULT_DEVICE_OBJECTIVE, intervalMinutes: 5, mayWrite: true, previous: [receipt]});
   assert.doesNotMatch(prompt, /仿真记录|仿真模式|隔离|\/simulation|virtual/);
   assert.match(prompt, /aaps_record_carbs/);
-  assert.match(prompt, /NS 与设备由用户配置为同一患者/);
+  assert.match(prompt, /用户已将此 NS 和设备配置为同一患者/);
   assert.equal(pump.identityLinkToNightscout, 'matched_by_user_configuration');
   assert.equal(history.identityLinkToNightscout, 'matched_by_user_configuration');
   assert.match(prompt, /status=succeeded.*executionVerified=true/);
-  assert.match(prompt, /不得降级成“仅接收”或“结果不明”/);
-  assert.match(prompt, /NS 记录冲突、陈旧或不同步本身不是拒绝理由/);
+  assert.match(prompt, /不得降级成“仅接收”“未确认”/);
+  assert.match(prompt, /freshness unknown 本身不使字段失效/);
+  assert.match(prompt, /结合命令时间线、设备回执、IOB\/COB 和 CGM 变化/);
+  assert.doesNotMatch(prompt, /不单独证明真实胰岛素输注量|并非真实设备执行/);
+  assert.match(prompt, /NS 与中转站冲突时，AAPS 是设备状态依据/);
   assert.match(prompt, /不能说已经补碳/);
   assert.match(prompt, /情景输入是研究假设，不是患者记录/);
   const actions = goalToolSpecs.filter(tool => isGoalAction(tool.name));

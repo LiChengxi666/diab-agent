@@ -740,3 +740,10 @@ relay/device 精确匹配有效。继续只读监控，不重发、取消或替�
 `accepted / executionVerified=false`，无新写入。虽然 Agent 开始转向避免叠加，但又将 freshness
 unknown 的 2.80 U 换算成约 112 mg/dL 理论覆盖量；此量不能视作已核验 IOB，且回落与 bolus
 之间没有执行终态或因果证据。后续继续观察，不重发或撤销这些请求。
+
+02:41–02:53Z 后续观察中，CGM 从 237 降至 232，再到 221；02:53Z 的 5 分钟速率约 −0.4，
+Agent 判断下降趋平。各轮均无新设备写入；02:41 轮仅查询 `cmd_19c3c59b5ca0`，仍
+`accepted / executionVerified=false`，02:46、02:53 未再次查询。AAPS IOB 报告由 2.75 降至
+2.58 U，但 freshness unknown；走势与该 bolus 可能进入 IOB 计算相容，却不足以证明实际输注或
+因果作用。Agent 多次以此 IOB 估算“覆盖纠正缺口”，这一量化依赖未核验字段，应继续视为
+决策口径风险。当前基础率仍未上报、loop disabled；不根据命令名义时长推断已恢复，也不重发。

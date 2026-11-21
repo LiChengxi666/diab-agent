@@ -133,17 +133,20 @@ export function projectDeviceEvidence(name, result, now = Date.now()) {
 
 export function projectOperation(receipt) {
   const id = receipt?.operationId;
-  const acknowledgement = typeof id === 'string' && id.length > 0 &&
-    ['pending', 'succeeded'].includes(receipt.status);
+  const hasOperationId = typeof id === 'string' && id.length > 0;
+  const acknowledgement = hasOperationId && receipt.status === 'pending';
+  const terminalSuccess = hasOperationId && receipt.status === 'succeeded';
   const unverified = ['execution_status_unknown', 'request_not_found', 'identity_mismatch'].includes(receipt?.errorCode);
   return {
-    status: acknowledgement ? 'accepted' : unverified || receipt?.status === 'unknown' || receipt?.status === 'pending' || !receipt ? 'unknown' : 'failed',
+    status: terminalSuccess ? 'succeeded' : acknowledgement ? 'accepted'
+      : unverified || receipt?.status === 'unknown' || receipt?.status === 'pending' || !receipt ? 'unknown' : 'failed',
     ...(id ? {operationId: id} : {}),
     ...(receipt?.errorCode === 'preflight_failed' ? {
       reason: 'device_preflight_failed', stage: 'preflight', submission: 'not_sent',
       ...(typeof receipt.summary === 'string' ? {detail: receipt.summary.slice(0, 600)} : {}),
     } : {}),
-    executionVerified: false,
+    executionVerified: terminalSuccess,
+    ...(terminalSuccess ? {executionEvidence: 'device_terminal_receipt'} : {}),
   };
 }
 
@@ -171,7 +174,7 @@ NS 与设备由用户配置为同一患者，无需官方配对接口或额外�
 ${trendReview ? 'NS 快照附有 missingInputEvidence 和 trendReview。按需参考 Skill 的 references/scheduled-trend-review.md：比较会改变判断的解释，用新 CGM 复核原来的预期。趋势吻合不证明活动发生，也不提供治疗参数或操作依据。' : ''}
 ${operation}
 发送前拦截时，按 detail 说明本地预检/参数限制，不要声称设备返回失败。输入和协议未变化时，不应再次尝试同一个不可编码命令，也不要用语义不同的操作替代。
-接收回执只证明服务器收到请求，不证明已输注或血糖已变化。提交状态不明时，只查询原操作编号（aaps_get_operation_status），不要重发。同样不要因为没有回执就说设备已执行。
+区分请求接收与执行终态：accepted 或初始接收回执只证明服务器收到请求；若查询原命令 ID 返回 status=succeeded、executionVerified=true，这是配置设备/中转站报告该命令执行成功，应如实报告，不得降级成“仅接收”或“结果不明”。该回执只证明设备侧报告的命令结果，不单独证明真实胰岛素输注量、基础率持续状态或血糖因果效果。pending/unknown 仍不是执行成功；状态不明时只查询原操作编号（aaps_get_operation_status），不要重发。没有终态回执时不要说设备已执行。
 请求时长经过不证明开始、结束或恢复基础率。未核验的请求不能作为干预有效/无效的因果证据；计划基础率不等于实际输注。decisionFacts 是确定性时间、窗口和数值计算：直接引用时区/当前 Profile 时段、低值样本跨度、变化率及实测减预测，不自行心算或凭记录计数猜删改。CV 是总体相对离散度，不是短期噪声或剂量分辨率；没有设备规格不能称某剂量低于有效步进。
 回升不证明补碳，下降不证明胰岛素叠加，不操作后改善不证明不操作最优。减少后续胰岛素并不增加其降糖作用，既往胰岛素仍可能继续作用；不能把两者混为一谈。相关机制或计算不确定时按需读取 references/scheduled-decision-evidence.md 和上游知识，使用计算/仿真工具核对，不把条件趋势当成治疗仿真。
 需要提出或修改条件计划时，可以用 check_goal_conditions 检查范围冲突和有效期；它不发送操作，不保存新记忆，不要求每轮规划。修改旧条件应说明依据，重叠条件给出不同动作时明确优先级。待检验假设和旧计划留在本会话中，依本轮证据更新，不能升格为已确认事实。

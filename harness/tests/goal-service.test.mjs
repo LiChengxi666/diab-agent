@@ -56,7 +56,7 @@ test('late wake skips missed slots and combines simultaneous extra checks', () =
   assert.equal(state.nextPeriodicAt, 1300);
 });
 
-test('models see ordinary AAPS commands, source separation and acceptance rather than execution', () => {
+test('models see accepted requests separately from device-reported terminal success', () => {
   const pump = projectDeviceEvidence('aaps_read_pump_status', {status: 'succeeded', data: {
     device_id: deviceId, name: 'virtual simulation device', transport: baseUrl, bg: 111, iob: 0,
   }});
@@ -64,7 +64,12 @@ test('models see ordinary AAPS commands, source separation and acceptance rather
     treatments: [{command_id: 'cmd_test', carbs: 1, status: 'success', reason: 'simulation supplied receipt'}]}});
   const receipt = projectOperation({status: 'succeeded', operationId: 'cmd_test',
     summary: 'Software simulation receipt'});
-  assert.deepEqual(receipt, {status: 'accepted', operationId: 'cmd_test', executionVerified: false});
+  assert.deepEqual(receipt, {status: 'succeeded', operationId: 'cmd_test', executionVerified: true,
+    executionEvidence: 'device_terminal_receipt'});
+  assert.deepEqual(projectOperation({status: 'pending', operationId: 'cmd_pending'}), {
+    status: 'accepted', operationId: 'cmd_pending', executionVerified: false,
+  });
+  assert.deepEqual(projectOperation({status: 'succeeded'}), {status: 'failed', executionVerified: false});
   assert.equal(projectOperation({status: 'unknown', operationId: 'cmd_other'}).status, 'unknown');
   const prompt = renderDeviceGoal({evidence: {pump, aapsHistory: history}, now: new Date(0), reason: 'periodic',
     objective: DEFAULT_DEVICE_OBJECTIVE, intervalMinutes: 5, mayWrite: true, previous: [receipt]});
@@ -73,7 +78,8 @@ test('models see ordinary AAPS commands, source separation and acceptance rather
   assert.match(prompt, /NS 与设备由用户配置为同一患者/);
   assert.equal(pump.identityLinkToNightscout, 'matched_by_user_configuration');
   assert.equal(history.identityLinkToNightscout, 'matched_by_user_configuration');
-  assert.match(prompt, /接收回执只证明服务器收到请求/);
+  assert.match(prompt, /status=succeeded.*executionVerified=true/);
+  assert.match(prompt, /不得降级成“仅接收”或“结果不明”/);
   assert.match(prompt, /NS 记录冲突、陈旧或不同步本身不是拒绝理由/);
   assert.match(prompt, /不能说已经补碳/);
   assert.match(prompt, /情景输入是研究假设，不是患者记录/);

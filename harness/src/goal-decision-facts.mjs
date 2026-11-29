@@ -151,5 +151,56 @@ export function decisionFacts(snapshot, previousIndex) {
   if (!snapshot || !Number.isFinite(Date.parse(snapshot.asOf))) return {status: 'unavailable'};
   const index = observationIndex(snapshot);
   return {status: 'available', asOf: snapshot.asOf, revision: hash(index),
-    profile: profileAt(snapshot.profile, snapshot.asOf), cgm: cgmFacts(snapshot), window: windowChanges(index, previousIndex)};
+    profile: profileAt(snapshot.profile, snapshot.asOf), treatments: treatmentFacts(snapshot),
+    cgm: cgmFacts(snapshot), window: windowChanges(index, previousIndex)};
+}
+
+export function treatmentFacts(snapshot) {
+  if (!Array.isArray(snapshot.treatments) || snapshot.unavailableCollections?.includes('treatments')) {
+    return {status: 'unavailable', source: 'nightscout'};
+  }
+  const now = Date.parse(snapshot.asOf);
+  const byId = new Map(), conflicts = new Set();
+  let invalidTimeRows = 0;
+  for (const row of snapshot.treatments) {
+    const at = timestamp(row);
+    if (!Number.isFinite(at)) { invalidTimeRows++; continue; }
+    if (at > now) continue;
+    const id = String(row._id ?? row.id ?? hash(row));
+    if (byId.has(id) && hash(byId.get(id).row) !== hash(row)) conflicts.add(id);
+    byId.set(id, {id, at, row});
+  }
+  const rows = [...byId.values()].filter(item => !conflicts.has(item.id)).sort((a, b) => a.at - b.at);
+  const summarize = since => {
+    const selected = rows.filter(item => item.at >= since);
+    return {from: iso(since), through: snapshot.asOf, scope: 'available_records_only',
+      byEventType: ['Meal Bolus', 'Correction Bolus', 'Bolus', 'Carb Correction', 'Bolus Wizard'].map(eventType => {
+        const events = selected.filter(item => item.row.eventType === eventType);
+        const doses = events.filter(item => typeof item.row.insulin === 'number' && Number.isFinite(item.row.insulin) && item.row.insulin >= 0);
+        return {eventType, recordCount: events.length, insulinRecordCount: doses.length,
+          insulinU: ['Bolus Wizard', 'Carb Correction'].includes(eventType) || doses.length !== events.length
+            ? null : Math.round(doses.reduce((sum, item) => sum + item.row.insulin, 0) * 1e6) / 1e6,
+          meaning: eventType === 'Bolus Wizard' ? 'calculator_records_not_delivered_boluses' : 'recorded_not_independently_verified_delivery'};
+      })};
+  };
+  const meal = rows.findLast(item => item.row.eventType === 'Meal Bolus');
+  const basals = rows.filter(item => item.row.eventType === 'Temp Basal');
+  const tempBasals = basals.slice(-4).map(item => {
+    const duration = item.row.duration;
+    const end = typeof duration === 'number' && Number.isFinite(duration) && duration >= 0 ? item.at + duration * minute : NaN;
+    const next = basals.find(candidate => candidate.at > item.at);
+    return {id: item.id, startAt: iso(item.at), durationMinutes: Number.isFinite(end) ? duration : null,
+      absoluteUph: item.row.absolute ?? null, percent: item.row.percent ?? null,
+      nominalEndAt: Number.isFinite(end) ? iso(end) : null,
+      minutesUntilNominalEnd: Number.isFinite(end) ? round((end - now) / minute) : null,
+      subsequentTempBasalAt: next ? iso(next.at) : null, endId: item.row.endId ?? null,
+      currentDeliveryVerified: false, meaning: 'record_schedule_not_current_pump_state'};
+  });
+  return {status: 'available', source: 'nightscout', asOf: snapshot.asOf,
+    invalidTimeRows, conflictingIdsExcluded: conflicts.size, duplicateIdentity: 'stable_id_or_identical_row',
+    last4Hours: summarize(now - 240 * minute),
+    sinceLatestMealBolus: meal ? {...summarize(meal.at), mealId: meal.id,
+      profileScheduleAtMeal: profileAt(snapshot.profile, iso(meal.at)),
+      profileScope: 'current_profile_evaluated_at_event_time_not_verified_historical_profile'} : null,
+    tempBasals};
 }

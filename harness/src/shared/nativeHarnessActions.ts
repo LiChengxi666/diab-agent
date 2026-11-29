@@ -380,6 +380,9 @@ export function createNativeHarnessActions(sessionId: string, input: {
           const review = validManualActionReview(record, provider.identity, provider.deviceId, id);
           const action = JSON.parse(record.exactAction).name as string;
           return {confirmationId: id, operationId: record.receipt?.operationId,
+            createdAt: record.createdAt ?? null, lastCheckedAt: record.lastCheckedAt ?? null,
+            requestedParameters: JSON.parse(record.exactAction).arguments,
+            receiptData: record.receipt?.data,
             clientRequestId: record.clientRequestId, errorCode: record.receipt?.errorCode, summary: record.receipt?.summary,
             action, description: actionDescription(record), deviceId: record.deviceId,
             blocksBolus: action === 'aaps_bolus' && unresolvedAction(record.receipt) && !review,

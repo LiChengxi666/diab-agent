@@ -330,7 +330,8 @@ export class AapsRelayClient implements AapsToolProvider {
       status: failed ? 'failed' : 'succeeded',
       operationId,
       summary: failed ? '虚拟泵报告命令执行失败。' : '虚拟泵已执行命令并返回结果。',
-      data,
+      data: {...data, source: 'relay_audit_receipt', auditAt: terminal.timestamp ?? null,
+        valueMeaning: 'requested_command_not_measured_delivery'},
       ...(failed ? { errorCode: terminal.action } : {}),
     };
   }

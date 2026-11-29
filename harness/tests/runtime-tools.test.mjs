@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {createRuntimeTools} from '../src/runtime-tools.mjs';
+import {createRuntimeTools, simulationInputEvidence} from '../src/runtime-tools.mjs';
 
 test('tools use runtime primitives, never the old chat workflow or confirmation API',async()=>{
   const calls=[];
@@ -20,6 +20,7 @@ test('snapshot IDs bind analysis and simulation to the same captured input',asyn
   const s=await tools.find(t=>t.name==='read_patient_snapshot').execute({},exec);
   const args={snapshotId:s.snapshotId};
   assert.deepEqual(await tools.find(t=>t.name==='analyze_state').execute(args,exec),captured);
-  assert.deepEqual(await tools.find(t=>t.name==='run_simulation').execute(args,exec),{...captured,asOf:new Date(captured.asOf)});
+  assert.deepEqual(await tools.find(t=>t.name==='run_simulation').execute(args,exec),{
+    ...captured,asOf:new Date(captured.asOf), inputEvidence: simulationInputEvidence(captured)});
   await assert.rejects(tools.find(t=>t.name==='run_simulation').execute({snapshotId:'fake'},exec),/Unknown snapshot/);
 });

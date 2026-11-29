@@ -5,6 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import {readSkillFile} from '../src/tools-plugin.mjs';
 
+test('scheduled goal can read the dedicated NS and AAPS semantics reference', async () => {
+  const text = await readSkillFile('/unused/skill-root', 'references/scheduled-ns-aaps-semantics.md', {}, true);
+  assert.match(text, /负值可能来自基础率减少\/暂停/);
+  assert.match(text, /unavailableCollections/);
+  assert.match(text, /设置指定时长内的最终绝对速率（U\/h），不是追加剂量/);
+});
+
 test('skill reads stay inside the package, including symlinks', async () => {
   const base = await mkdtemp(path.join(os.tmpdir(), 'sweet-skill-'));
   try {

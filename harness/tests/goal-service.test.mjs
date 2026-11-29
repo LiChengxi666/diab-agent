@@ -47,7 +47,7 @@ test('accumulated user context triggers rollover independently of raw log size',
 test('late wake skips missed slots and combines simultaneous extra checks', () => {
   const state = {nextPeriodicAt: 1000, extraWake: {at: 1250}};
   assert.equal(takeDue(state, 999, 100), null);
-  assert.deepEqual(takeDue(state, 1260, 100), {reason: 'periodic', scheduledAt: 1000});
+  assert.deepEqual(takeDue(state, 1260, 100), {reason: 'periodic', scheduledAt: 1000, mergedWake: {at: 1250}});
   assert.equal(state.nextPeriodicAt, 1300);
   assert.equal(state.extraWake, undefined);
   assert.equal(takeDue(state, 1260, 100), null);
@@ -79,6 +79,9 @@ test('models see accepted requests separately from device-reported terminal succ
   assert.equal(pump.identityLinkToNightscout, 'matched_by_user_configuration');
   assert.equal(history.identityLinkToNightscout, 'matched_by_user_configuration');
   assert.match(prompt, /status=succeeded.*executionVerified=true/);
+  assert.match(prompt, /每个操作 ID 必须逐字来自本轮工具返回的原请求绑定结果/);
+  assert.match(prompt, /previous 是既有操作记录，不是本轮操作提案/);
+  assert.match(prompt, /绝对临时基础率时，参数是持续期间的最终 U\/h，不是“额外增加 U”/);
   assert.match(prompt, /不得降级成“仅接收”“未确认”/);
   assert.match(prompt, /freshness unknown 本身不使字段失效/);
   assert.match(prompt, /结合命令时间线、设备回执、IOB\/COB 和 CGM 变化/);
@@ -130,9 +133,10 @@ test('relay connection is independent of field timestamps and missing basal neve
   assert.equal(deviceStatus.connection, 'online');
   assert.equal(deviceStatus.heartbeatFreshness, 'recent');
   assert.equal(deviceStatus.uploadFreshness, 'recent');
-  assert.deepEqual(deviceStatus.fieldFreshness, {iob: 'stale', cob: 'recent', pump_connected: 'unknown', currentBasalUph: 'not_reported'});
-  assert.equal(deviceStatus.data.iob, undefined);
-  assert.equal(deviceStatus.lastReported.iob, 0);
+  assert.deepEqual(deviceStatus.fieldFreshness, {bg: 'not_reported', bg_mgdl: 'not_reported', glucose: 'not_reported',
+    iob: 'stale', cob: 'recent', pump_connected: 'unknown', currentBasalUph: 'not_reported'});
+  assert.equal(deviceStatus.data.iob, 0);
+  assert.equal(deviceStatus.fieldFreshness.iob, 'stale');
   assert.equal(deviceStatus.data.cob, 3);
   assert.equal(deviceStatus.data.currentBasalUph, null);
   assert.equal(pump({...live, currentBasalUph: 0, currentBasalAt: live.status_received_at}).data.currentBasalUph, 0);
@@ -140,6 +144,25 @@ test('relay connection is independent of field timestamps and missing basal neve
   assert.equal(pump({...live, offline: true}).connection, 'offline');
   assert.equal(pump({...live, status_received_at: undefined}).uploadFreshness, 'unknown');
   assert.equal(projectDeviceEvidence('aaps_read_pump_status', null).connection, 'unknown');
+});
+
+test('AAPS status projection retains stale signed IOB and annotates its age instead of dropping the value', () => {
+  const now = Date.parse('2026-11-18T08:52:54Z');
+  const projected = projectDeviceEvidence('aaps_read_pump_status', {status: 'succeeded', data: {
+    iob: -0.42, cob: 0, pump_connected: true, currentBasalUph: 0.7,
+    status_received_at: '2026-11-18T08:52:00Z', currentBasalAt: '2026-11-18T08:51:50Z',
+    source_timestamps: {iob: '2026-11-18T08:41:58Z', cob: '2026-11-18T08:52:00Z', pump_connected: '2026-11-18T08:52:00Z'},
+  }}, now);
+  assert.equal(projected.data.iob, -0.42);
+  assert.equal(projected.data.cob, 0);
+  assert.equal(projected.data.pump_connected, true);
+  assert.equal(projected.fieldFreshness.iob, 'stale');
+  assert.equal(projected.fieldFreshness.cob, 'recent');
+  assert.equal(projected.data.currentBasalUph, 0.7);
+  const prompt = renderDeviceGoal({evidence: {pump: projected}, now: new Date(now), reason: 'periodic',
+    objective: 'fixture', intervalMinutes: 5, mayWrite: true, previous: []});
+  assert.match(prompt, /负 IOB 可以由先前减少\/暂停基础率产生/);
+  assert.match(prompt, /保留其原值并按年龄降低权重/);
 });
 
 test('Nightscout fallback stays patient history and cannot supply configured device state', () => {

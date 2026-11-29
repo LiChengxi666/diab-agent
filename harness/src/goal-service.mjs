@@ -9,7 +9,7 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import {createSweetSession} from './session.mjs';
 import {createRuntimeTools} from './runtime-tools.mjs';
 import {goalToolSpecs, isGoalAction} from './goal-tool-specs.mjs';
-import {projectDeviceEvidence, projectOperation, renderDeviceGoal, upgradeDecisionSession} from './goal-device-policy.mjs';
+import {projectDeviceEvidence, projectOperation, priorOperation, renderDeviceGoal, upgradeDecisionSession} from './goal-device-policy.mjs';
 import {SnapshotStore} from './snapshot-store.mjs';
 import {goalTrendReview} from './goal-trend-review.mjs';
 import {decisionFacts, observationIndex} from './goal-decision-facts.mjs';
@@ -109,8 +109,21 @@ export function takeDue(state, now, interval, firstReason) {
   if (now < due && !firstReason) return null;
   const periodic = state.nextPeriodicAt <= now;
   if (periodic) state.nextPeriodicAt += (Math.floor((now - state.nextPeriodicAt) / interval) + 1) * interval;
-  if (state.extraWake?.at <= now || (periodic && interval >= 300000 && state.extraWake?.at <= now + 60000)) delete state.extraWake;
-  return {reason: firstReason ?? (periodic ? 'periodic' : 'extra'), scheduledAt: firstReason ? now : due};
+  const consumedExtra = state.extraWake?.at <= now || (periodic && interval >= 300000 && state.extraWake?.at <= now + 60000);
+  const mergedWake = periodic && consumedExtra ? {...state.extraWake} : undefined;
+  if (consumedExtra) delete state.extraWake;
+  return {reason: firstReason ?? (periodic ? 'periodic' : 'extra'), scheduledAt: firstReason ? now : due,
+    ...(mergedWake ? {mergedWake} : {})};
+}
+
+export function schedulerFacts(state) {
+  const periodic = Number.isFinite(state.nextPeriodicAt) ? state.nextPeriodicAt : Infinity;
+  const extra = Number.isFinite(state.extraWake?.at) ? state.extraWake.at : Infinity;
+  const time = at => Number.isFinite(at) ? iso(at) : null;
+  return {nextPeriodicAt: time(periodic), extraWake: Number.isFinite(extra)
+    ? {at: iso(extra), reason: state.extraWake.reason} : null,
+    nextWakeAt: time(Math.min(periodic, extra)),
+    extraWakePolicy: 'single_earliest_only_periodic_within_60_seconds_may_consume_extra'};
 }
 
 export function goalWake(args, now) {
@@ -211,7 +224,8 @@ export async function runGoal({config, directory, journalDirectory = path.join(d
         state.extraWake = wake;
         await save();
       }
-      return {scheduled: true, at: iso(state.extraWake.at), reason: state.extraWake.reason};
+      return {scheduled: true, at: iso(state.extraWake.at), reason: state.extraWake.reason,
+        scheduler: schedulerFacts(state)};
     }
     if (name === 'check_goal_conditions') {
       return checkGoalConditions(args, Date.now());
@@ -311,10 +325,7 @@ export async function runGoal({config, directory, journalDirectory = path.join(d
     tools = createRuntimeTools(goalRuntime, session.id, snapshotStore);
     if (mayWrite) simulator = createGoalSimulationActions(session.id, run.id, relayConfig, async () => relay, async () => signal.throwIfAborted());
     run.stage = 'goal_cycle';
-    const previous = (await simulator?.context() ?? []).slice(-30).map(item => ({
-      action: item.action, description: item.description, blocksNewBolus: item.blocksBolus,
-      ...projectOperation({operationId: item.operationId, status: item.status, errorCode: item.errorCode}),
-    }));
+    const previous = (await simulator?.context() ?? []).slice(-30).map(priorOperation);
     const recentPreflightFailures = state.runs?.slice(-6).flatMap(round => (round.simulationActions ?? [])
       .filter(action => action.receipt?.errorCode === 'preflight_failed')
       .map(action => ({tool: action.tool, ...projectOperation(action.receipt)}))).slice(-5);
@@ -348,7 +359,8 @@ export async function runGoal({config, directory, journalDirectory = path.join(d
       await save();
       return renderDeviceGoal({evidence, now: new Date(run.startedAt), reason: probe ? '用户请求' : run.reason,
         objective, intervalMinutes: config.intervalMinutes, mayWrite, previous, recentPreflightFailures,
-        patient: config.patient ?? {}, glucose: config.glucose ?? {}, trendReview, decisionFacts: currentFacts});
+        patient: config.patient ?? {}, glucose: config.glucose ?? {}, trendReview, decisionFacts: currentFacts,
+        scheduler: {...schedulerFacts(state), mergedWake: run.mergedWake ?? null}});
     });
     if (probe && !probeAccepted) throw Error('Simulator record not accepted');
   } finally {

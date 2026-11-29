@@ -68,11 +68,17 @@ export function goalTrendReview(snapshot, priorRuns) {
       if (prior?.observedAt === iso(observed[0]) && prior.observedMgdl === observed[1]) continue;
       const errorsMgdl = Object.fromEntries(Object.entries(point.projectedMgdl)
         .map(([key, predicted]) => [key, predicted === null ? null : round(observed[1] - predicted)]));
-      matches.push({forecastRunId: run.id, anchorAt: old.anchorAt, minutes, targetAt: point.at,
+      matches.push({forecastRunId: run.id, comparisonId: key, observationId: iso(observed[0]),
+        anchorAt: old.anchorAt, minutes, targetAt: point.at,
         observedAt: iso(observed[0]), observedMgdl: observed[1], projectedMgdl: point.projectedMgdl, errorsMgdl,
         ...(prior ? {revision: (prior.revision ?? 1) + 1, supersedesObservation: {at: prior.observedAt, mgdl: prior.observedMgdl}} : {})});
     }
     return matches;
   });
-  return {...scope, forecast, checks, reviewStatus: checks.length ? 'matched_cgm' : previous.length ? 'no_matching_cgm' : 'no_prior_forecast'};
+  const pending = previous.flatMap(run => run.trendForecast.points.filter(point => Date.parse(point.at) > asOf)
+    .map(point => ({forecastRunId: run.id, minutes: point.minutes, targetAt: point.at, status: 'target_not_reached'})));
+  return {...scope, forecast, checks, pending,
+    comparisonMeaning: 'branches_are_alternatives_not_independent_trials; shared_observationId_is_one_measurement',
+    errorMeaning: 'observed_minus_projected_mgdl',
+    reviewStatus: checks.length ? 'matched_cgm' : previous.length ? 'no_matching_cgm' : 'no_prior_forecast'};
 }

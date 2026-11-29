@@ -9,7 +9,8 @@ export const name = 'sweet-tools';
 export const inject = ['tools'];
 
 const goalSkillRoot = fileURLToPath(new URL('../skills/scheduled-goal/', import.meta.url));
-const goalReferences = new Set(['references/scheduled-trend-review.md', 'references/scheduled-decision-evidence.md']);
+const goalReferences = new Set(['references/scheduled-trend-review.md', 'references/scheduled-decision-evidence.md',
+  'references/scheduled-ns-aaps-semantics.md']);
 
 async function readSkillText(root, relativePath) {
   if (!root) throw Error('Skill package is not configured');

@@ -1,5 +1,20 @@
 import {randomUUID} from 'node:crypto';
 import {goalActivityEvidence} from './goal-activity-evidence.mjs';
+import {profileAt} from './goal-decision-facts.mjs';
+
+export function simulationInputEvidence(snapshot) {
+  const status = snapshot.deviceStatus;
+  const finite = value => typeof value === 'number' && Number.isFinite(value) ? value : null;
+  const profile = profileAt(snapshot.profile, snapshot.asOf);
+  return {source: 'captured_nightscout_snapshot', asOf: snapshot.asOf,
+    relayStatusIncluded: false, deviceStatusRecordedAt: status?.created_at ?? status?.timestamp ?? null,
+    iobU: finite(status?.loop?.iob?.iob ?? status?.openaps?.iob?.iob),
+    cobG: finite(status?.loop?.cob?.cob ?? status?.openaps?.suggested?.COB),
+    suggestedRateUph: finite(status?.openaps?.suggested?.rate),
+    scheduledBasalUph: profile.values?.basal?.value ?? null,
+    basalMeaning: 'runtime_uses_openaps_suggested_rate_else_profile_schedule_not_measured_delivery',
+    missingValuesAreNotZero: true, modelOutputIsNotFutureMeasurement: true};
+}
 
 const number = description => ({type:'number', description});
 const string = description => ({type:'string', description});
@@ -65,7 +80,8 @@ export function createRuntimeTools(runtime, ownerId, snapshotStore) {
   tools.push({name:'run_simulation',description:'Run the existing LoopInsighT1 patient simulation and candidate evaluation on a captured snapshot. Model predictions are not actual future measurements. Do not fabricate approved patient parameters.',parameters:{snapshotId:{type:'string',required:true}},async execute(args,exec){
     own(exec);
     const data=await snapshot(args.snapshotId);
-    return runtime.simulate({snapshot:{...data,...(typeof data.asOf==='string'?{asOf:new Date(data.asOf)}:{})}});
+    const result = await runtime.simulate({snapshot:{...data,...(typeof data.asOf==='string'?{asOf:new Date(data.asOf)}:{})}});
+    return {...result, inputEvidence: simulationInputEvidence(data)};
   }});
   tools.push({name:'run_scenario',description:'Run a synthetic LoopInsighT1 scenario with explicit parameters, meals and exercise; not a patient treatment command.',parameters:{
     start:{type:'string',required:true},end:{type:'string',required:true},dtMinutes:{type:'number',required:true},seed:{type:'integer',required:true},basalRateUPerHour:{type:'number',required:true},

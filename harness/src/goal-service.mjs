@@ -219,6 +219,18 @@ export async function runGoal({config, directory, journalDirectory = path.join(d
   let currentPump;
   let currentTrendReview;
   let currentPrevious = [];
+  const refreshPrevious = async (nowMs = Date.now()) => {
+    const allPrevious = (await simulator?.context() ?? []).slice(-30).map(priorOperation);
+    currentPrevious = allPrevious.filter(item => {
+      if (!['succeeded', 'failed'].includes(item.status)) return true;
+      const startMs = Date.parse(item.commandEvidence?.executed_at ?? item.commandEvidence?.auditAt ?? item.submittedAt ?? '');
+      if (!Number.isFinite(startMs)) return true;
+      const durationMin = Number(item.requestedParameters?.durationMinutes);
+      const endMs = Number.isFinite(durationMin) ? startMs + durationMin * 60000 : startMs;
+      return (nowMs - startMs) <= 4 * 3600000 || (nowMs - endMs) <= 2 * 3600000;
+    });
+    return currentPrevious;
+  };
   const dispatch = async (name, args, callId) => {
     signal.throwIfAborted();
     if (!calls.has(name) || !args || typeof args !== 'object' || Array.isArray(args) || !callId) throw Error('Invalid tool call');
@@ -257,6 +269,7 @@ export async function runGoal({config, directory, journalDirectory = path.join(d
       actions.push({...record, tool: name, receipt: {...record.receipt, ...receipt}});
       run.simulationActions = actions;
       await save();
+      await refreshPrevious().catch(() => {});
       observe({event: 'device_tool_result', runId: run.id, tool: name, status: receipt.status,
         operationId: record.receipt.operationId, code: record.receipt.diagnostics?.code ?? record.receipt.errorCode});
       return receipt;
@@ -338,18 +351,7 @@ export async function runGoal({config, directory, journalDirectory = path.join(d
     tools = createRuntimeTools(goalRuntime, session.id, snapshotStore);
     if (mayWrite) simulator = createGoalSimulationActions(session.id, run.id, relayConfig, async () => relay, async () => signal.throwIfAborted());
     run.stage = 'goal_cycle';
-    const allPrevious = (await simulator?.context() ?? []).slice(-30).map(priorOperation);
-    const nowMs = run.startedAt ?? Date.now();
-    // Keep all unresolved operations plus recent (<=4h) or still-active/recently-expired (<=2h) terminal receipts.
-    const previous = allPrevious.filter(item => {
-      if (!['succeeded', 'failed'].includes(item.status)) return true;
-      const startMs = Date.parse(item.commandEvidence?.executed_at ?? item.submittedAt ?? '');
-      if (!Number.isFinite(startMs)) return true;
-      const durationMin = Number(item.requestedParameters?.durationMinutes);
-      const endMs = Number.isFinite(durationMin) ? startMs + durationMin * 60000 : startMs;
-      return (nowMs - startMs) <= 4 * 3600000 || (nowMs - endMs) <= 2 * 3600000;
-    });
-    currentPrevious = previous;
+    const previous = await refreshPrevious(run.startedAt ?? Date.now());
     const recentPreflightFailures = state.runs?.slice(-6).flatMap(round => (round.simulationActions ?? [])
       .filter(action => action.receipt?.errorCode === 'preflight_failed')
       .map(action => ({tool: action.tool, ...projectOperation(action.receipt)}))).slice(-5);

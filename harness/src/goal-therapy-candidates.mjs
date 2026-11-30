@@ -21,7 +21,7 @@ function findActiveAgentActions(previous, nowMs) {
     .filter(item => item && ['succeeded', 'accepted'].includes(item.status))
     .sort((a, b) => Date.parse(a.submittedAt ?? 0) - Date.parse(b.submittedAt ?? 0));
   for (const item of ordered) {
-    const startMs = Date.parse(item.commandEvidence?.executed_at ?? item.submittedAt ?? '');
+    const startMs = Date.parse(item.commandEvidence?.executed_at ?? item.commandEvidence?.auditAt ?? item.submittedAt ?? '');
     if (!Number.isFinite(startMs) || startMs > nowMs + 60000) continue;
     const elapsedMin = (nowMs - startMs) / 60000;
     const params = item.requestedParameters ?? {};
@@ -153,14 +153,20 @@ export function computeTherapyCandidates({decisionFacts, pump, trendReview, prev
   }
 
   // 2. Regime-specific proactive multi-modal candidates.
+  // Hardware/patch pumps (e.g. EOPatch2) reject startTempBasal with "Internal error" while
+  // another temp basal is still running; avoid mid-flight overwrite unless remaining <= 2 min.
+  const hasActiveTempBasal = Boolean(activeAgent.tempBasal && activeAgent.tempBasal.remainingMinutes > 2);
   if (severeLowRisk) {
     regime = 'hypo_or_rapid_fall_risk';
-    const alreadyZero = activeAgent.tempBasal && (activeAgent.tempBasal.percent === 0 || activeAgent.tempBasal.rateUph === 0) &&
-      activeAgent.tempBasal.remainingMinutes >= 15;
-    if (!alreadyZero) {
+    const alreadyLowOrZero = hasActiveTempBasal &&
+      ((activeAgent.tempBasal.percent !== null && activeAgent.tempBasal.percent <= 30) || activeAgent.tempBasal.rateUph === 0);
+    if (!hasActiveTempBasal) {
       const durationMinutes = bg < 80 ? 60 : 30;
       addCandidate('aaps_temp_basal_percent', {percent: 0, durationMinutes}, 'basal_suspend', 1,
         `BG ${bg} mg/dL 伴下降/低血糖预警（30m 预测 tapers=${proj30Tapers ?? 'n/a'}），暂停基础率 ${durationMinutes} 分钟以减少后续胰岛素输入。`);
+    } else if (!alreadyLowOrZero && !candidates.some(c => c.tool === 'aaps_cancel_temp_basal')) {
+      addCandidate('aaps_cancel_temp_basal', {}, 'reversal_cleanup', 1,
+        `当前仍有在途临时基础率（剩余 ${activeAgent.tempBasal.remainingMinutes} 分钟），需先取消旧临时基础率才能切换为 0% 暂停（避免泵端覆盖报错）。`);
     }
     if (activeAgent.tempTarget?.preset !== 'HYPO') {
       addCandidate('aaps_temp_target', {preset: 'HYPO'}, 'temp_target', 2,
@@ -169,11 +175,13 @@ export function computeTherapyCandidates({decisionFacts, pump, trendReview, prev
   } else if (moderateLowRisk) {
     regime = 'gentle_fall_toward_low';
     const pct = bg < 90 ? 30 : 50;
-    const alreadyReduced = activeAgent.tempBasal && activeAgent.tempBasal.percent !== null &&
-      activeAgent.tempBasal.percent <= pct && activeAgent.tempBasal.remainingMinutes >= 15;
-    if (!alreadyReduced) {
+    const alreadyReduced = hasActiveTempBasal && activeAgent.tempBasal.percent !== null && activeAgent.tempBasal.percent <= 60;
+    if (!hasActiveTempBasal) {
       addCandidate('aaps_temp_basal_percent', {percent: pct, durationMinutes: 30}, 'basal_reduce', 1,
         `BG ${bg} mg/dL 缓降接近目标下沿，温和下调基础率至 Profile 的 ${pct}% 持续 30 分钟（不必一刀切停到 0%）。`);
+    } else if (!alreadyReduced && !candidates.some(c => c.tool === 'aaps_cancel_temp_basal')) {
+      addCandidate('aaps_cancel_temp_basal', {}, 'reversal_cleanup', 1,
+        `当前仍有在途临时基础率（剩余 ${activeAgent.tempBasal.remainingMinutes} 分钟），需先取消旧临时基础率再按需下调（避免泵端覆盖报错）。`);
     }
     if (!activeAgent.tempTarget || !['HYPO', 'ACTIVITY'].includes(activeAgent.tempTarget.preset)) {
       addCandidate('aaps_temp_target', {preset: bg < 90 ? 'HYPO' : 'ACTIVITY'}, 'temp_target', 2,
@@ -212,12 +220,10 @@ export function computeTherapyCandidates({decisionFacts, pump, trendReview, prev
         {netNeedU: round2(netNeedU), extendedDoseU: extDose, durationMinutes: extDuration});
     }
 
-    // Candidate C: Elevated temp basal percent (works even when IOB is moderate)
+    // Candidate C: Elevated temp basal percent (only when no Agent temp basal is already in-flight)
     const targetPct = bg >= 210 || risingFast ? 180 : bg >= 180 ? 150 : 130;
     const durationMinutes = bg >= 195 ? 60 : 30;
-    const alreadyHighTemp = activeAgent.tempBasal && activeAgent.tempBasal.percent !== null &&
-      activeAgent.tempBasal.percent >= targetPct && activeAgent.tempBasal.remainingMinutes >= 15;
-    if (!alreadyHighTemp && (relayIob === null || relayIob < safetyCaps.maxIobForBolusU + 1.0)) {
+    if (!hasActiveTempBasal && (relayIob === null || relayIob < safetyCaps.maxIobForBolusU + 1.0)) {
       addCandidate('aaps_temp_basal_percent', {percent: targetPct, durationMinutes}, 'basal_increase',
         bolusAllowed && netNeedU !== null && netNeedU >= 0.2 ? 2 : 1,
         `上调临时基础率至 Profile 计划值的 ${targetPct}% 持续 ${durationMinutes} 分钟，温和压制持续高血糖/上行趋势${scheduledBasalUph !== null ? `（Profile 计划段 ${scheduledBasalUph} U/h）` : ''}。`,

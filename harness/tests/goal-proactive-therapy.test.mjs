@@ -205,3 +205,62 @@ test('renderDeviceGoal preserves fallback reason and primary controller instruct
   assert.equal(evidence.configuredDevice.history.status, 'unavailable');
   assert.equal(evidence.configuredDevice.history.reason, 'relay_history_empty');
 });
+
+test('computeTherapyCandidates avoids overlapping an active in-flight temp basal and uses auditAt timing', () => {
+  // Mirror live incident: BASAL 180 30 executed via auditAt 07:00:09Z -> at 07:18:00Z ~12 min remain
+  const now = Date.parse('2026-11-30T07:18:00Z');
+  const activeHigh = computeTherapyCandidates({
+    now,
+    decisionFacts: {
+      profile: mmolProfile,
+      cgm: {current: {at: '2026-11-30T07:14:23Z', value: 190, ageMinutes: 3.6}, rates: [{minutes: 15, rateMgdlPerMinute: 1.0}]},
+    },
+    pump: onlinePump({bg: 190, iob: 2.75}),
+    trendReview: null,
+    previous: [{
+      action: 'aaps_temp_basal_percent', status: 'succeeded', operationId: 'cmd_180',
+      submittedAt: '2026-11-30T06:58:36Z',
+      commandEvidence: {auditAt: '2026-11-30T07:00:09Z'},
+      requestedParameters: {percent: 180, durationMinutes: 30},
+    }],
+  });
+  assert.equal(activeHigh.candidates.some(c => c.tool === 'aaps_temp_basal_percent'), false);
+  assert.ok(activeHigh.activeAgentActions.tempBasal.remainingMinutes > 11);
+
+  // If severe hypo hits while a high temp basal is in-flight, propose cancel_temp_basal instead of overwriting directly
+  const urgentDrop = computeTherapyCandidates({
+    now,
+    decisionFacts: {
+      profile: mmolProfile,
+      cgm: {current: {at: '2026-11-30T07:14:23Z', value: 78, ageMinutes: 3.6}, rates: [{minutes: 15, rateMgdlPerMinute: -1.8}]},
+    },
+    pump: onlinePump({bg: 78, iob: 2.0}),
+    trendReview: null,
+    previous: [{
+      action: 'aaps_temp_basal_percent', status: 'succeeded', operationId: 'cmd_180',
+      submittedAt: '2026-11-30T06:58:36Z',
+      commandEvidence: {auditAt: '2026-11-30T07:00:09Z'},
+      requestedParameters: {percent: 180, durationMinutes: 30},
+    }],
+  });
+  assert.equal(urgentDrop.candidates.some(c => c.tool === 'aaps_cancel_temp_basal'), true);
+  assert.equal(urgentDrop.candidates.some(c => c.tool === 'aaps_temp_basal_percent'), false);
+
+  // Once the 180% temp basal expires (07:30:09Z -> at 07:31:00Z), new temp basal is allowed again
+  const afterExpiry = computeTherapyCandidates({
+    now: Date.parse('2026-11-30T07:31:00Z'),
+    decisionFacts: {
+      profile: mmolProfile,
+      cgm: {current: {at: '2026-11-30T07:28:00Z', value: 192, ageMinutes: 3}, rates: [{minutes: 15, rateMgdlPerMinute: 0.6}]},
+    },
+    pump: onlinePump({bg: 192, iob: 2.5}),
+    trendReview: null,
+    previous: [{
+      action: 'aaps_temp_basal_percent', status: 'succeeded', operationId: 'cmd_180',
+      submittedAt: '2026-11-30T06:58:36Z',
+      commandEvidence: {auditAt: '2026-11-30T07:00:09Z'},
+      requestedParameters: {percent: 180, durationMinutes: 30},
+    }],
+  });
+  assert.equal(afterExpiry.candidates.some(c => c.tool === 'aaps_temp_basal_percent'), true);
+});

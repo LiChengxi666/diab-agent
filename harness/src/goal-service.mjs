@@ -13,6 +13,7 @@ import {projectDeviceEvidence, projectOperation, priorOperation, renderDeviceGoa
 import {SnapshotStore} from './snapshot-store.mjs';
 import {goalTrendReview} from './goal-trend-review.mjs';
 import {decisionFacts, observationIndex} from './goal-decision-facts.mjs';
+import {computeTherapyCandidates} from './goal-therapy-candidates.mjs';
 import {checkGoalConditions} from './goal-condition-check.mjs';
 import {errorDetail, saveDurably} from './goal-errors.mjs';
 import {atomicWrite, bindGoalPlatform} from './goal-platform.mjs';
@@ -25,7 +26,7 @@ const skillRoot = fileURLToPath(new URL('../skill-source/skills/blood-glucose-ma
 const operationQuery = 'aaps_get_operation_status';
 const relayTool = new AsyncLocalStorage();
 export const MAX_RESUMABLE_USER_MESSAGES = 32;
-export const MAX_RESUMABLE_USER_TEXT_BYTES = 128 * 1024;
+export const MAX_RESUMABLE_USER_TEXT_BYTES = 256 * 1024;
 const iso = at => new Date(at).toISOString();
 
 function textBytes(value) {
@@ -215,17 +216,29 @@ export async function runGoal({config, directory, journalDirectory = path.join(d
   let probeCallId;
   let probeAccepted = false;
   let currentFacts;
+  let currentPump;
+  let currentTrendReview;
+  let currentPrevious = [];
   const dispatch = async (name, args, callId) => {
     signal.throwIfAborted();
     if (!calls.has(name) || !args || typeof args !== 'object' || Array.isArray(args) || !callId) throw Error('Invalid tool call');
     if (name === 'schedule_goal_wake') {
       const wake = goalWake(args, Date.now());
-      if (!state.extraWake || wake.at < state.extraWake.at) {
+      const replace = args.replace === true;
+      const shouldUpdate = !state.extraWake || replace || wake.at < state.extraWake.at;
+      if (shouldUpdate) {
         state.extraWake = wake;
         await save();
       }
-      return {scheduled: true, at: iso(state.extraWake.at), reason: state.extraWake.reason,
+      return {scheduled: shouldUpdate, replaced: Boolean(replace && shouldUpdate), keptEarlierWake: !shouldUpdate,
+        requestedAt: iso(wake.at), at: iso(state.extraWake.at), reason: state.extraWake.reason,
         scheduler: schedulerFacts(state)};
+    }
+    if (name === 'compute_therapy_candidates') {
+      return computeTherapyCandidates({
+        decisionFacts: currentFacts, pump: currentPump, trendReview: currentTrendReview,
+        previous: currentPrevious, now: Date.now(),
+      });
     }
     if (name === 'check_goal_conditions') {
       return checkGoalConditions(args, Date.now());
@@ -325,7 +338,18 @@ export async function runGoal({config, directory, journalDirectory = path.join(d
     tools = createRuntimeTools(goalRuntime, session.id, snapshotStore);
     if (mayWrite) simulator = createGoalSimulationActions(session.id, run.id, relayConfig, async () => relay, async () => signal.throwIfAborted());
     run.stage = 'goal_cycle';
-    const previous = (await simulator?.context() ?? []).slice(-30).map(priorOperation);
+    const allPrevious = (await simulator?.context() ?? []).slice(-30).map(priorOperation);
+    const nowMs = run.startedAt ?? Date.now();
+    // Keep all unresolved operations plus recent (<=4h) or still-active/recently-expired (<=2h) terminal receipts.
+    const previous = allPrevious.filter(item => {
+      if (!['succeeded', 'failed'].includes(item.status)) return true;
+      const startMs = Date.parse(item.commandEvidence?.executed_at ?? item.submittedAt ?? '');
+      if (!Number.isFinite(startMs)) return true;
+      const durationMin = Number(item.requestedParameters?.durationMinutes);
+      const endMs = Number.isFinite(durationMin) ? startMs + durationMin * 60000 : startMs;
+      return (nowMs - startMs) <= 4 * 3600000 || (nowMs - endMs) <= 2 * 3600000;
+    });
+    currentPrevious = previous;
     const recentPreflightFailures = state.runs?.slice(-6).flatMap(round => (round.simulationActions ?? [])
       .filter(action => action.receipt?.errorCode === 'preflight_failed')
       .map(action => ({tool: action.tool, ...projectOperation(action.receipt)}))).slice(-5);
@@ -354,6 +378,8 @@ export async function runGoal({config, directory, journalDirectory = path.join(d
         run.trendChecks = trendReview.checks;
       }
       currentFacts = decisionFacts(snapshot, state.observationIndex);
+      currentPump = evidence.pump;
+      currentTrendReview = trendReview;
       run.decisionFacts = currentFacts;
       if (snapshot) state.observationIndex = observationIndex(snapshot);
       await save();

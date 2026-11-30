@@ -6,11 +6,51 @@ import {goalToolSpecs, isGoalAction} from '../src/goal-tool-specs.mjs';
 import {mkdtemp, mkdir, rm, writeFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {createNativeHarnessActions} from '../dist/goal-shared.mjs';
 
 const baseUrl = 'https://relay.example/simulation';
 const deviceId = 'fixture-virtual-device';
 const relay = {baseUrl, deviceId, aiKey: 'fixture'};
 const device = baseUrl + '/api/v1/device/' + deviceId;
+
+test('recurring goal can make an independent bolus decision while app confirmations retain the unresolved-action guard', async () => {
+  const now = new Date('2026-11-21T14:50:00Z');
+  const makeStorage = async () => {
+    const records = new Map();
+    const storage = {getItem: async key => records.get(key) ?? null, setItem: async (key, value) => records.set(key, value),
+      getAllKeys: async () => [...records.keys()]};
+    await storage.setItem('sweet_harness_action_v1:old-bolus', JSON.stringify({state: 'receipt', deviceId,
+      identity: JSON.stringify([baseUrl, deviceId]), exactAction: JSON.stringify({deviceId, name: 'aaps_bolus', arguments: {insulinU: 2.2}}),
+      at: '2026-11-21T02:27:07Z', createdAt: '2026-11-21T02:27:07Z', recoveryProtocolVersion: 1,
+      receipt: {status: 'pending', operationId: 'cmd_old', summary: 'still unresolved'}}));
+    return storage;
+  };
+  const submitted = [];
+  const provider = {identity: JSON.stringify([baseUrl, deviceId]), deviceId, async invoke(call) {
+    if (call.name === 'aaps_read_pump_status') return {status: 'succeeded', data: {source: 'aaps_relay', device_id: deviceId,
+      offline: false, pump_connected: true, last_seen: now.toISOString()}};
+    submitted.push(call);
+    return {status: 'pending', operationId: 'cmd_new', summary: 'accepted'};
+  }};
+  const appActions = createNativeHarnessActions('app-session', {provider: async () => provider, now: () => now,
+    journal: await makeStorage()});
+  const appResult = await appActions.prepare('prepare_bolus', {insulinU: 1});
+  assert.equal(appResult.status, 'blocked');
+  assert.equal(appResult.errorCode, 'unresolved_operation');
+  assert.equal(submitted.length, 0);
+  appActions.close();
+
+  const goalActions = createNativeHarnessActions('goal-session', {provider: async () => provider, now: () => now,
+    journal: await makeStorage(), blockBolusOnUnresolvedAction: false});
+  const prepared = await goalActions.prepare('prepare_bolus', {insulinU: 1});
+  assert.equal(prepared.status, 'requires_user_confirmation');
+  const receipt = await goalActions.confirm(prepared.approval.confirmationId, true, {maySubmit: () => true, submitted: () => {}});
+  assert.equal(receipt.operationId, 'cmd_new');
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].name, 'aaps_bolus');
+  assert.equal((await goalActions.context()).find(item => item.operationId === 'cmd_old').blocksBolus, false);
+  goalActions.close();
+});
 
 test('large tool logs alone do not force a physical session rollover', async t => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'diab-session-budget-'));
@@ -90,7 +130,7 @@ test('models see accepted requests separately from device-reported terminal succ
   assert.match(prompt, /不能说已经补碳/);
   assert.match(prompt, /情景输入是研究假设，不是患者记录/);
   const actions = goalToolSpecs.filter(tool => isGoalAction(tool.name));
-  assert.equal(actions.length, 6);
+  assert.equal(actions.length, 9);
   assert.doesNotMatch(JSON.stringify(actions), /isolation|simulat|virtual/);
 });
 

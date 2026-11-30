@@ -1,12 +1,13 @@
 import type {AapsToolCall, AapsToolProvider} from './aapsTools';
 
 export interface ActionDraft {
-  operation: 'basal' | 'bolus' | 'carbs' | 'cancel_basal';
+  operation: 'basal' | 'bolus' | 'extended_bolus' | 'cancel_extended_bolus' | 'carbs' | 'cancel_basal' | 'temp_target';
   temporary?: boolean;
   durationMinutes?: number;
   mode?: 'relative_percent' | 'percent' | 'absolute';
   reference?: 'current' | 'profile';
   amount?: number;
+  preset?: 'MEAL' | 'ACTIVITY' | 'HYPO' | 'CANCEL';
   direction?: 'increase' | 'decrease';
   updatedAt: string;
   deviceId?: string;
@@ -79,9 +80,15 @@ export function mergeActionDraft(query:string, previous:ActionDraft|undefined, m
 }
 
 export async function prepareActionDraft(draft:ActionDraft, provider:AapsToolProvider|null, now:Date):Promise<{text:string;call?:AapsToolCall;description?:string;draft:ActionDraft}> {
-  const known=[draft.operation==='basal'?'临时基础率操作':draft.operation,
+  const opLabel = draft.operation==='basal'?'临时基础率操作'
+    :draft.operation==='extended_bolus'?'方波大剂量操作'
+    :draft.operation==='cancel_extended_bolus'?'取消方波大剂量'
+    :draft.operation==='temp_target'?'临时目标操作'
+    :draft.operation;
+  const known=[opLabel,
     draft.durationMinutes!==undefined?`持续 ${draft.durationMinutes} 分钟`:null,
     draft.reference?`参照：${draft.reference==='current'?'当前执行值':'Profile 计划值'}`:null,
+    draft.preset?`预设：${draft.preset}`:null,
     draft.amount!==undefined?`用户指定数值：${draft.amount}`:null].filter(Boolean).join('；');
   const stop=(reason:string)=>({text:`已保留：${known}。\n${reason}\n尚未发送命令。`,draft});
   if(draft.operation==='basal'){
@@ -92,8 +99,18 @@ export async function prepareActionDraft(draft:ActionDraft, provider:AapsToolPro
     if(draft.mode==='relative_percent'&&!draft.direction)return stop('还缺调整方向，上调还是下调？');
     if(draft.mode!=='absolute'&&!draft.reference)return stop('还缺参照：相对当前执行值，还是 Profile 计划值？');
   }
-  if(draft.operation!=='cancel_basal'&&(draft.amount===undefined||!Number.isFinite(draft.amount)||draft.amount<0))return stop('操作数值缺失或无效。');
-  if((draft.operation==='carbs'||draft.operation==='bolus')&&draft.amount===0)return stop('该操作数值必须大于零。');
+  if(draft.operation==='extended_bolus'){
+    if(draft.durationMinutes===undefined||!Number.isInteger(draft.durationMinutes)||draft.durationMinutes<15||draft.durationMinutes>360){
+      return stop('方波大剂量持续时间须为 15–360 分钟内的整数。');
+    }
+  }
+  if(draft.operation==='temp_target'){
+    const preset=typeof draft.preset==='string'?draft.preset.trim().toUpperCase():'';
+    if(!['MEAL','ACTIVITY','HYPO','CANCEL'].includes(preset))return stop('临时目标预设必须为 MEAL、ACTIVITY、HYPO 或 CANCEL。');
+    draft={...draft,preset:preset as ActionDraft['preset']};
+  }
+  if(!['cancel_basal','cancel_extended_bolus','temp_target'].includes(draft.operation)&&(draft.amount===undefined||!Number.isFinite(draft.amount)||draft.amount<0))return stop('操作数值缺失或无效。');
+  if((draft.operation==='carbs'||draft.operation==='bolus'||draft.operation==='extended_bolus')&&draft.amount===0)return stop('该操作数值必须大于零。');
   if(!provider)return stop('无法核对目标设备：中转站未配置。');
   let status;
   try{status=await provider.invoke({id:'action-preflight',name:'aaps_read_pump_status',arguments:{requireRelay:true}});}catch{return stop('目标设备状态读取失败，请重试；已保留上述参数。');}
@@ -103,10 +120,24 @@ export async function prepareActionDraft(draft:ActionDraft, provider:AapsToolPro
   if(typeof target!=='string')return stop('中转站状态缺少设备标识，无法核对目标。');
   if(draft.deviceId&&draft.deviceId!==target)return stop('目标设备发生变化，已保留参数但不会迁移到另一台设备，请重新发起操作。');
   draft={...draft,deviceId:target};
-  if(data.offline===true||data.pump_connected===false)return stop('中转站报告设备离线或泵未连接，暂不生成可执行动作。');
+  if(data.offline===true||(!['carbs','temp_target'].includes(draft.operation)&&data.pump_connected===false))return stop('中转站报告设备离线或泵未连接，暂不生成可执行动作。');
   const lastSeen=Date.parse(String(data.last_seen??''));
   if(!Number.isFinite(lastSeen)||now.getTime()-lastSeen>5*60000||lastSeen>now.getTime()+60000)return stop('目标设备状态缺少有效时间戳或已过期，请先刷新设备状态；参数已保留。');
-  if(draft.operation!=='carbs' && data.pump_connected!==true)return stop('目标设备没有提供明确的泵连接状态，尚不能完成设备核对。');
+  if(!['carbs','temp_target'].includes(draft.operation) && data.pump_connected!==true)return stop('目标设备没有提供明确的泵连接状态，尚不能完成设备核对。');
+  if(draft.operation==='bolus'||draft.operation==='extended_bolus'){
+    const limits=(data.safety_limits&&typeof data.safety_limits==='object'?data.safety_limits:{}) as Record<string,unknown>;
+    const maxSingle=typeof limits.max_single_bolus==='number'&&Number.isFinite(limits.max_single_bolus)?limits.max_single_bolus:5;
+    const minBg=typeof limits.min_bg_for_bolus==='number'&&Number.isFinite(limits.min_bg_for_bolus)?limits.min_bg_for_bolus:70;
+    const maxIob=typeof limits.max_iob_for_bolus==='number'&&Number.isFinite(limits.max_iob_for_bolus)?limits.max_iob_for_bolus:3;
+    if(draft.amount!>maxSingle)return stop(`请求剂量 ${draft.amount} U 超过设备单次安全上限 ${maxSingle} U。`);
+    const rawBg=typeof data.bg_mgdl==='number'?data.bg_mgdl:typeof data.bg==='number'?data.bg:undefined;
+    const bgMgdl=rawBg!==undefined&&Number.isFinite(rawBg)
+      ?(typeof data.units==='string'&&/mmol/i.test(data.units)&&data.bg_mgdl===undefined?rawBg*18:rawBg):undefined;
+    if(bgMgdl!==undefined&&bgMgdl<minBg)return stop(`中转站血糖 ${Math.round(bgMgdl)} mg/dL 低于安全下限 ${minBg} mg/dL，禁止追加胰岛素。`);
+    if(typeof data.iob==='number'&&Number.isFinite(data.iob)&&data.iob>=maxIob){
+      return stop(`中转站 IOB ${data.iob.toFixed(2)} U 已达到或超过安全上限 ${maxIob} U，禁止追加胰岛素。`);
+    }
+  }
   let name:AapsToolCall['name'];let args:Record<string,unknown>;let description:string;
   if(draft.operation==='basal'){
     if(draft.mode!=='absolute'&&draft.reference==='current'){
@@ -119,19 +150,32 @@ export async function prepareActionDraft(draft:ActionDraft, provider:AapsToolPro
       if(draft.mode==='relative_percent'&&!draft.direction)return stop('还缺调整方向：上调还是下调？');
       const factor=draft.mode==='relative_percent'?1+(draft.direction==='decrease'?-1:1)*draft.amount!/100:draft.amount!/100;
       const rateUph=Math.round(rate*factor*1e6)/1e6;
-      if(rateUph<0||Number.isInteger(rateUph))return stop('计算结果暂不能用当前中转站绝对基础率命令无歧义地表示，请核对接口能力。');
-      name='aaps_temp_basal_absolute';args={rateUph,durationMinutes:draft.durationMinutes};
-      description=`基于设备当前执行值 ${rate} U/h（${data.currentBasalAt}），设为 ${rateUph} U/h，持续 ${draft.durationMinutes} 分钟`;
+      if(rateUph<0||(rateUph>0&&Number.isInteger(rateUph)))return stop('计算结果暂不能用当前中转站绝对基础率命令无歧义地表示，请核对接口能力。');
+      if(rateUph===0){
+        name='aaps_temp_basal_percent';args={percent:0,durationMinutes:draft.durationMinutes};
+        description=`暂停基础率 0%（0 U/h），持续 ${draft.durationMinutes} 分钟`;
+      }else{
+        name='aaps_temp_basal_absolute';args={rateUph,durationMinutes:draft.durationMinutes};
+        description=`基于设备当前执行值 ${rate} U/h（${data.currentBasalAt}），设为 ${rateUph} U/h，持续 ${draft.durationMinutes} 分钟`;
+      }
     }else if(draft.mode==='absolute'){
-      if(Number.isInteger(draft.amount))return stop('当前中转站整数绝对基础率命令存在编码歧义，未生成命令。');
-      name='aaps_temp_basal_absolute';args={rateUph:draft.amount,durationMinutes:draft.durationMinutes};description=`设为 ${draft.amount} U/h，持续 ${draft.durationMinutes} 分钟`;
+      if(draft.amount===0){
+        name='aaps_temp_basal_percent';args={percent:0,durationMinutes:draft.durationMinutes};
+        description=`暂停基础率 0%（0 U/h），持续 ${draft.durationMinutes} 分钟`;
+      }else{
+        if(Number.isInteger(draft.amount))return stop('当前中转站整数绝对基础率命令存在编码歧义，请改用百分比接口或非整数绝对速率（如 0.75、1.25 U/h）。');
+        name='aaps_temp_basal_absolute';args={rateUph:draft.amount,durationMinutes:draft.durationMinutes};description=`设为 ${draft.amount} U/h，持续 ${draft.durationMinutes} 分钟`;
+      }
     }else{
       if(draft.mode==='relative_percent'&&!draft.direction)return stop('还缺调整方向：上调还是下调？');
       const percent=draft.mode==='relative_percent'?100+(draft.direction==='decrease'?-1:1)*draft.amount!:draft.amount!;
-      if(!Number.isInteger(percent)||percent<0)return stop('最终百分比无法通过当前接口校验。');
+      if(!Number.isInteger(percent)||percent<0||percent>500)return stop('最终百分比无法通过当前接口校验（须为 0–500 整数）。');
       name='aaps_temp_basal_percent';args={percent,durationMinutes:draft.durationMinutes};description=`设为 Profile 计划基础率的 ${percent}%，持续 ${draft.durationMinutes} 分钟`;
     }
-  }else if(draft.operation==='bolus'){name='aaps_bolus';args={insulinU:draft.amount};description=`用户指定大剂量 ${draft.amount} U`;
+  }else if(draft.operation==='bolus'){name='aaps_bolus';args={insulinU:draft.amount};description=`大剂量 ${draft.amount} U`;
+  }else if(draft.operation==='extended_bolus'){name='aaps_extended_bolus';args={insulinU:draft.amount,durationMinutes:draft.durationMinutes};description=`方波大剂量 ${draft.amount} U，持续 ${draft.durationMinutes} 分钟`;
+  }else if(draft.operation==='cancel_extended_bolus'){name='aaps_cancel_extended_bolus';args={};description='取消方波大剂量';
+  }else if(draft.operation==='temp_target'){name='aaps_temp_target';args={preset:draft.preset};description=`临时目标 ${draft.preset}`;
   }else if(draft.operation==='carbs'){name='aaps_record_carbs';args={carbsG:draft.amount};description=`记录碳水 ${draft.amount} g`;
   }else{name='aaps_cancel_temp_basal';args={};description='取消临时基础率';}
   const call:AapsToolCall={id:`action-${now.getTime()}`,name,arguments:{...args,expectedDeviceId:target,reason:description,confidence:1}};

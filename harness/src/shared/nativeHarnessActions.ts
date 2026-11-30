@@ -67,10 +67,13 @@ function actionDescription(record: ActionRecord): string {
   const args = action.arguments ?? {};
   switch (action.name) {
     case 'aaps_bolus': return `注射 ${String(args.insulinU)} U`;
+    case 'aaps_extended_bolus': return `方波大剂量 ${String(args.insulinU)} U，${String(args.durationMinutes)} 分钟`;
+    case 'aaps_cancel_extended_bolus': return '取消方波大剂量';
     case 'aaps_record_carbs': return `记录碳水 ${String(args.carbsG)} g`;
     case 'aaps_temp_basal_absolute': return `临时基础率 ${String(args.rateUph)} U/h，${String(args.durationMinutes)} 分钟`;
     case 'aaps_temp_basal_percent': return `临时基础率 ${String(args.percent)}%，${String(args.durationMinutes)} 分钟`;
     case 'aaps_cancel_temp_basal': return '取消临时基础率';
+    case 'aaps_temp_target': return `临时目标 ${String(args.preset)}`;
     default: return '设备操作';
   }
 }
@@ -84,11 +87,16 @@ function draftFor(name: string, args: Record<string, unknown>, now: Date): Actio
   switch (name) {
     case 'prepare_record_carbs': return {operation: 'carbs', amount: value('carbsG'), updatedAt};
     case 'prepare_bolus': return {operation: 'bolus', amount: value('insulinU'), updatedAt};
+    case 'prepare_extended_bolus': return {operation: 'extended_bolus', amount: value('insulinU'),
+      durationMinutes: value('durationMinutes'), updatedAt};
+    case 'prepare_cancel_extended_bolus': return {operation: 'cancel_extended_bolus', updatedAt};
     case 'prepare_temp_basal_absolute': return {operation: 'basal', temporary: true, mode: 'absolute',
       amount: value('rateUph'), durationMinutes: value('durationMinutes'), updatedAt};
     case 'prepare_temp_basal_percent': return {operation: 'basal', temporary: true, mode: 'percent', reference: 'profile',
       amount: value('percent'), durationMinutes: value('durationMinutes'), updatedAt};
     case 'prepare_cancel_temp_basal': return {operation: 'cancel_basal', updatedAt};
+    case 'prepare_temp_target': return {operation: 'temp_target',
+      preset: (typeof args.preset === 'string' ? args.preset.trim().toUpperCase() : undefined) as ActionDraft['preset'], updatedAt};
     default: throw new Error('Unsupported preparation tool');
   }
 }
@@ -109,6 +117,7 @@ export function createNativeHarnessActions(sessionId: string, input: {
   provider: () => Promise<AapsToolProvider>;
   now?: () => Date;
   journal?: ActionStorage;
+  blockBolusOnUnresolvedAction?: boolean;
 }) {
   const now = input.now ?? (() => new Date());
   const journal = actionJournal(input.journal);
@@ -178,7 +187,7 @@ export function createNativeHarnessActions(sessionId: string, input: {
       const prepared = await prepareActionDraft(draft, provider, now());
       if (closed || turn !== generation) throw new Error('Preparation superseded');
       if (!prepared.call || !prepared.draft.deviceId) return {status: 'needs_information', text: prepared.text};
-      if (prepared.call.name === 'aaps_bolus') {
+      if (input.blockBolusOnUnresolvedAction !== false && prepared.call.name === 'aaps_bolus') {
         const blocked = await journal.blockingBolus(prepared.draft.deviceId, undefined, provider.identity);
         if (blocked) return {status: 'blocked', executed: false, errorCode: 'unresolved_operation',
           operationId: blocked.record.receipt?.operationId,
@@ -220,7 +229,8 @@ export function createNativeHarnessActions(sessionId: string, input: {
         }
         // Keep the original transport/identity, including for its receipt.
         const provider = item.provider;
-        if (item.approval.call.name === 'aaps_bolus' && await journal.blockingBolus(item.approval.deviceId, confirmationId, provider.identity)) {
+        if (input.blockBolusOnUnresolvedAction !== false && item.approval.call.name === 'aaps_bolus' &&
+            await journal.blockingBolus(item.approval.deviceId, confirmationId, provider.identity)) {
           return {status: 'failed' as const, errorCode: 'unresolved_operation', summary: '同设备原注射尚未核对，本次新命令未发送。',
             diagnostics: {stage: 'validation' as const, code: 'unresolved_operation' as const}};
         }
@@ -385,7 +395,8 @@ export function createNativeHarnessActions(sessionId: string, input: {
             receiptData: record.receipt?.data,
             clientRequestId: record.clientRequestId, errorCode: record.receipt?.errorCode, summary: record.receipt?.summary,
             action, description: actionDescription(record), deviceId: record.deviceId,
-            blocksBolus: action === 'aaps_bolus' && unresolvedAction(record.receipt) && !review,
+            blocksBolus: input.blockBolusOnUnresolvedAction !== false && action === 'aaps_bolus' &&
+              unresolvedAction(record.receipt) && !review,
             status: review && unresolvedAction(record.receipt) ? 'reviewed' : originalStatus(record), originalReceiptStatus: originalStatus(record),
             manualReview: review ? {source: review.source, outcome: review.outcome, reviewedAt: review.reviewedAt,
               conflict: reviewConflict(record, review)} : undefined};

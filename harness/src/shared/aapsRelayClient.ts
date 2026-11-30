@@ -385,12 +385,23 @@ export function relayCommandForToolCall(call: AapsToolCall): string {
       return `CARBS ${positiveNumber(call.arguments.carbsG, '碳水克数')}`;
     case 'aaps_bolus':
       return `BOLUS ${positiveNumber(call.arguments.insulinU, '大剂量')}`;
+    case 'aaps_extended_bolus':
+      return `EXTENDED ${positiveNumber(call.arguments.insulinU, '方波大剂量')} ${positiveInteger(call.arguments.durationMinutes, '持续时间')}`;
+    case 'aaps_cancel_extended_bolus':
+      return 'EXTENDED CANCEL';
     case 'aaps_temp_basal_absolute':
       return `BASAL ${nonNegativeNumber(call.arguments.rateUph, '基础率')} ${positiveInteger(call.arguments.durationMinutes, '持续时间')}`;
     case 'aaps_temp_basal_percent':
       return `BASAL ${nonNegativeNumber(call.arguments.percent, '基础率百分比')} ${positiveInteger(call.arguments.durationMinutes, '持续时间')}`;
     case 'aaps_cancel_temp_basal':
       return 'BASAL STOP';
+    case 'aaps_temp_target': {
+      const preset = stringArgument(call.arguments.preset).toUpperCase();
+      if (!['MEAL', 'ACTIVITY', 'HYPO', 'CANCEL'].includes(preset)) {
+        throw new Error('临时目标预设必须为 MEAL、ACTIVITY、HYPO 或 CANCEL');
+      }
+      return `TEMPTARGET ${preset}`;
+    }
     default:
       throw new Error(`工具 ${call.name} 不是中转站写入操作`);
   }

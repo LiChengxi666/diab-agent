@@ -45,7 +45,8 @@ export function createGoalSimulationActions(sessionId: string, runId: string,
         ...(call.name === 'aaps_get_operation_status' ? {} : {reason: `Agent 持续目标仿真：${String(call.arguments.reason ?? call.name)}`})}});
     },
   };
-  const actions = createNativeHarnessActions(sessionId, {provider: async () => provider, journal: AsyncStorage});
+  const actions = createNativeHarnessActions(sessionId, {provider: async () => provider, journal: AsyncStorage,
+    blockBolusOnUnresolvedAction: false});
   let closed = false;
   const executions = new Map<string, {signature: string; result: Promise<GoalSimulationRecord>}>();
   return {
@@ -56,7 +57,7 @@ export function createGoalSimulationActions(sessionId: string, runId: string,
         await assertActive();
         return {tool, parameters, destination: baseUrl, receipt: await actions.reconcile(parameters.operationId)};
       }
-      if (!/^simulation_(record_carbs|bolus|temp_basal_absolute|temp_basal_percent|cancel_temp_basal)$/.test(tool)) throw new Error('未知仿真操作');
+      if (!/^simulation_(record_carbs|bolus|extended_bolus|cancel_extended_bolus|temp_basal_absolute|temp_basal_percent|cancel_temp_basal|temp_target)$/.test(tool)) throw new Error('未知仿真操作');
       const signature = JSON.stringify({tool, parameters});
       const existing = executions.get(callId);
       if (existing) {

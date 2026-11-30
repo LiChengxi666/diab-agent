@@ -31,10 +31,13 @@ export const READ_TOOL_SPECS = [
 
 const ACTION_SPECS = [
   {operation:'aaps_record_carbs', parameters:{carbsG:{...number('User-specified carbohydrate grams'),required:true}}},
-  {operation:'aaps_bolus', parameters:{insulinU:{...number('Exact user-specified insulin units; never guess missing doses'),required:true}}},
-  {operation:'aaps_temp_basal_absolute', parameters:{rateUph:{...number('Final absolute U/h, not a relative increase'),required:true},durationMinutes:{...number('Explicit positive duration in minutes'),required:true}}},
-  {operation:'aaps_temp_basal_percent', parameters:{percent:{...number('Final integer percentage of scheduled Profile basal, not current delivered rate'),required:true},durationMinutes:{...number('Explicit positive duration in minutes'),required:true}}},
+  {operation:'aaps_bolus', parameters:{insulinU:{...number('Exact insulin units backed by deterministic calculation or patient protocol'),required:true}}},
+  {operation:'aaps_extended_bolus', parameters:{insulinU:{...number('Total extended (square-wave) insulin units backed by deterministic calculation'),required:true},durationMinutes:{...number('Explicit positive integer duration in minutes (15-360)'),required:true}}},
+  {operation:'aaps_cancel_extended_bolus', parameters:{}},
+  {operation:'aaps_temp_basal_absolute', parameters:{rateUph:{...number('Final absolute U/h (use non-integer decimals like 0.75 or 1.25, or 0 to suspend)'),required:true},durationMinutes:{...number('Explicit positive integer duration in minutes'),required:true}}},
+  {operation:'aaps_temp_basal_percent', parameters:{percent:{...number('Final integer percentage (0-500) of scheduled Profile basal'),required:true},durationMinutes:{...number('Explicit positive integer duration in minutes'),required:true}}},
   {operation:'aaps_cancel_temp_basal', parameters:{}},
+  {operation:'aaps_temp_target', parameters:{preset:{type:'string',enum:['MEAL','ACTIVITY','HYPO','CANCEL'],description:'Temporary target preset: MEAL (lower target before/during rise), ACTIVITY (higher target for exercise/gentle drop), HYPO (protective high target), or CANCEL (restore normal target)',required:true}}},
 ];
 
 /** Native DSH tools wrap the existing runtime; its chat/planner entry is never used. */

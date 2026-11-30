@@ -5,9 +5,12 @@ export type AapsToolName =
   | 'aaps_read_profile'
   | 'aaps_read_pump_status'
   | 'aaps_bolus'
+  | 'aaps_extended_bolus'
+  | 'aaps_cancel_extended_bolus'
   | 'aaps_temp_basal_absolute'
   | 'aaps_temp_basal_percent'
   | 'aaps_cancel_temp_basal'
+  | 'aaps_temp_target'
   | 'aaps_get_operation_status';
 
 export interface AapsToolCall {

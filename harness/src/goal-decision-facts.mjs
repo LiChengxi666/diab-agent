@@ -177,9 +177,17 @@ export function treatmentFacts(snapshot) {
       byEventType: ['Meal Bolus', 'Correction Bolus', 'Bolus', 'Carb Correction', 'Bolus Wizard'].map(eventType => {
         const events = selected.filter(item => item.row.eventType === eventType);
         const doses = events.filter(item => typeof item.row.insulin === 'number' && Number.isFinite(item.row.insulin) && item.row.insulin >= 0);
+        const carbs = events.filter(item => typeof item.row.carbs === 'number' && Number.isFinite(item.row.carbs) && item.row.carbs > 0);
+        const recordedInsulinU = ['Bolus Wizard', 'Carb Correction'].includes(eventType)
+          ? null : doses.length ? Math.round(doses.reduce((sum, item) => sum + item.row.insulin, 0) * 1e6) / 1e6 : 0;
+        const recordedCarbsG = carbs.length ? Math.round(carbs.reduce((sum, item) => sum + item.row.carbs, 0) * 1e6) / 1e6 : 0;
         return {eventType, recordCount: events.length, insulinRecordCount: doses.length,
+          missingInsulinCount: events.length - doses.length,
           insulinU: ['Bolus Wizard', 'Carb Correction'].includes(eventType) || doses.length !== events.length
-            ? null : Math.round(doses.reduce((sum, item) => sum + item.row.insulin, 0) * 1e6) / 1e6,
+            ? null : recordedInsulinU,
+          recordedInsulinU,
+          carbRecordCount: carbs.length,
+          recordedCarbsG,
           meaning: eventType === 'Bolus Wizard' ? 'calculator_records_not_delivered_boluses' : 'recorded_not_independently_verified_delivery'};
       })};
   };

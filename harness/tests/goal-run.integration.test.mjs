@@ -108,7 +108,11 @@ for (const mode of ['read', 'write']) test(`scheduled Harness derives write tool
   const advertised = modelRequests[0].tools.map(tool => tool.function.name);
   assert.ok(advertised.includes('read_glucose_skill'));
   assert.ok(advertised.includes('run_simulation'));
+  assert.ok(advertised.includes('compute_therapy_candidates'));
   assert.equal(advertised.includes('aaps_bolus'), true);
+  assert.equal(advertised.includes('aaps_extended_bolus'), true);
+  assert.equal(advertised.includes('aaps_cancel_extended_bolus'), true);
+  assert.equal(advertised.includes('aaps_temp_target'), true);
   assert.equal(advertised.includes('aaps_record_carbs'), true);
   const messages = modelRequests.at(-1).messages;
   const content = message => typeof message.content === 'string' ? message.content : message.content[0].text;

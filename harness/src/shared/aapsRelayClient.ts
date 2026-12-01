@@ -28,6 +28,7 @@ interface RelayCommand {
   client_request_id?: string;
   cmd?: string;
   status?: string;
+  expires_at?: string;
 }
 
 interface RelayAuditLog {
@@ -197,8 +198,13 @@ export class AapsRelayClient implements AapsToolProvider {
       status: 'pending',
       operationId: command.command_id,
       diagnostics: {stage: 'receipt', code: 'accepted', httpStatus: response.status},
-      summary: `中转站已接收 ${command.cmd ?? cmd}，等待虚拟泵执行回执。`,
-      data: { commandId: command.command_id, relayStatus: command.status ?? 'approved', ...(requestId ? {clientRequestId: requestId} : {}) },
+      summary: `中转站已接收 ${command.cmd ?? cmd}，等待设备拉取执行回执。`,
+      data: {
+        commandId: command.command_id,
+        relayStatus: command.status ?? 'approved',
+        ...(typeof command.expires_at === 'string' ? {expiresAt: command.expires_at} : {}),
+        ...(requestId ? {clientRequestId: requestId} : {}),
+      },
     };
   }
 
@@ -255,19 +261,21 @@ export class AapsRelayClient implements AapsToolProvider {
         value.cmd !== expected.expectedCommand || (expected.operationId && value.command_id !== expected.operationId)) {
       return this.unverified('identity_mismatch', '原命令回执与设备、请求编号或操作内容不匹配，原状态保留。', expected.operationId);
     }
-    if (!['approved', 'executing', 'success', 'error'].includes(String(value.status)) ||
+    if (!['approved', 'executing', 'success', 'error', 'expired'].includes(String(value.status)) ||
         (['success', 'error'].includes(String(value.status)) &&
           (typeof value.result !== 'string' || typeof value.executed_at !== 'string' || !Number.isFinite(Date.parse(value.executed_at))))) {
       return this.unverified('invalid_response', '原命令状态或终态字段尚未核实，原状态保留。', value.command_id);
     }
     const pending = ['approved', 'executing'].includes(String(value.status));
-    const failed = value.status === 'error';
+    const expired = value.status === 'expired';
+    const failed = value.status === 'error' || expired;
     return {status: pending ? 'pending' : failed ? 'failed' : 'succeeded', operationId: value.command_id,
-      ...(failed ? {errorCode: 'error'} : {}),
+      ...(expired ? {errorCode: 'expired'} : failed ? {errorCode: 'error'} : {}),
       summary: pending ? '已找到原请求对应的命令，执行结果尚未核实；不会重新提交。'
+        : expired ? '原命令超时未被设备拉取，已由中转站自动过期作废（未执行、无部分输注风险；不代表参数非法或泵故障）。'
         : failed ? '原命令回执报告执行失败；失败不保证未发生部分操作，没有重发。' : '已按原请求编号核实匹配的命令执行回执。',
       diagnostics: {stage: 'query', code: 'accepted', requestId: expected.requestId},
-      data: {...value, source: 'relay_command_receipt', valueMeaning: 'requested_command_not_measured_delivery'}};
+      data: {...value, ...(expired ? {expired: true} : {}), source: 'relay_command_receipt', valueMeaning: 'requested_command_not_measured_delivery'}};
   }
 
   private async readCanonicalStatus(call: AapsToolCall): Promise<AapsProviderResult> {
@@ -319,20 +327,26 @@ export class AapsRelayClient implements AapsToolProvider {
       return unverified('identity_mismatch', '原命令审计的设备不匹配，未采用该回执。');
     }
     const successes = logs.filter(log => ['executed', 'success'].includes(log.action ?? ''));
-    const failures = logs.filter(log => ['failed', 'error', 'rejected'].includes(log.action ?? ''));
+    const failures = logs.filter(log => ['failed', 'error', 'rejected', 'expired'].includes(log.action ?? ''));
     if (successes.length && failures.length) return unverified('audit_conflict', '原命令终态回执冲突，请由维护者核对；不会自动解除保护。');
     const terminal = successes[0] ?? failures[0];
     if (!terminal) return unverified('audit_incomplete',
       `本次审计范围内未核实原命令终态（最近 ${hours} 小时，最多 1000 条${audit.logs.length >= 1000 ? '，结果可能截断' : ''}）。不能认定仍在排队或未执行，请联系维护者核对原命令。`);
     const failed = failures.length > 0;
+    const expired = failed && (
+      terminal.action === 'expired' ||
+      (typeof terminal.detail === 'string' && /^\s*expired\s*:/i.test(terminal.detail))
+    );
     const data = parseAuditDetail(terminal.detail);
     return {
       status: failed ? 'failed' : 'succeeded',
       operationId,
-      summary: failed ? '虚拟泵报告命令执行失败。' : '虚拟泵已执行命令并返回结果。',
-      data: {...data, source: 'relay_audit_receipt', auditAt: terminal.timestamp ?? null,
+      summary: expired
+        ? '原命令超时未被设备拉取，已由中转站自动过期作废（未执行、无部分输注风险；不代表参数非法或泵故障）。'
+        : failed ? '设备报告命令执行失败。' : '设备已执行命令并返回结果。',
+      data: {...data, ...(expired ? {expired: true} : {}), source: 'relay_audit_receipt', auditAt: terminal.timestamp ?? null,
         valueMeaning: 'requested_command_not_measured_delivery'},
-      ...(failed ? { errorCode: terminal.action } : {}),
+      ...(expired ? { errorCode: 'expired' } : failed ? { errorCode: terminal.action } : {}),
     };
   }
 

@@ -2,7 +2,7 @@
 // configuration, not evidence or instructions for the decision model.
 import {relayHistoryRows} from './goal-history.mjs';
 
-export const DEVICE_PROMPT_VERSION = 10;
+export const DEVICE_PROMPT_VERSION = 11;
 export const DEFAULT_DEVICE_OBJECTIVE = '作为已配置设备的主控 Agent，持续监测血糖趋势、IOB/COB 与预测风险，结合确定性候选计算主动采取多种合适措施（校正大剂量、方波大剂量、上调或下调临时基础率、趋势反转时取消过期临时基础率/方波、临时目标）控制血糖；仅在血糖平稳且无需干预时说明理由并继续观察。';
 const legacyDefaults = new Set([
   '持续检查当前数据源的血糖趋势与风险，结合近期记录和仿真给出判断，必要时安排复查。仅在明确说明依据、参数和证据限制后，才向隔离的虚拟设备记录研究用仿真操作；没有必要时不写入。不要把仿真写入当作真实治疗或生理反馈。',
@@ -113,7 +113,7 @@ export function projectDeviceEvidence(name, result, now = Date.now()) {
         statusUploadAt: 'server_receipt_not_field_sampling', sourceTimestamps: 'reported_per_field_sampling_if_available',
         missingSamplingTime: 'retain_value_but_do_not_compute_rates_from_contact_or_query_times'},
       data: {...select(data, ['bg', 'bg_mgdl', 'glucose', 'units', 'direction', 'trend', 'bg_trend', 'last_seen',
-        'loop_mode', 'battery', 'reservoir', ...timedRelayFields]),
+        'last_poll_at', 'command_channel_online', 'loop_mode', 'battery', 'reservoir', ...timedRelayFields]),
         ...(data.safety_limits && typeof data.safety_limits === 'object' ? {safety_limits: select(data.safety_limits, [
           'max_single_bolus', 'max_daily_bolus', 'min_bg_for_bolus', 'max_iob_for_bolus',
           'bolus_cooldown_minutes', 'carbs_cooldown_minutes', 'extended_cooldown_minutes',
@@ -144,6 +144,7 @@ export function projectOperation(receipt) {
   const hasOperationId = typeof id === 'string' && id.length > 0;
   const acknowledgement = hasOperationId && receipt.status === 'pending';
   const terminalSuccess = hasOperationId && receipt.status === 'succeeded';
+  const expired = receipt?.errorCode === 'expired' || receipt?.data?.expired === true || receipt?.data?.status === 'expired';
   const unverified = ['execution_status_unknown', 'request_not_found', 'identity_mismatch'].includes(receipt?.errorCode);
   return {
     status: terminalSuccess ? 'succeeded' : acknowledgement ? 'accepted'
@@ -153,10 +154,11 @@ export function projectOperation(receipt) {
       reason: 'device_preflight_failed', stage: 'preflight', submission: 'not_sent',
       ...(typeof receipt.summary === 'string' ? {detail: receipt.summary.slice(0, 600)} : {}),
     } : {}),
+    ...(expired ? {reason: 'command_expired_unfetched', expired: true} : {}),
     executionVerified: terminalSuccess,
     ...(terminalSuccess ? {executionEvidence: 'device_terminal_receipt'} : {}),
     ...(receipt?.data ? {commandEvidence: {
-      ...select(receipt.data, ['cmd', 'value', 'duration', 'created_at', 'executed_at', 'auditAt', 'source', 'valueMeaning']),
+      ...select(receipt.data, ['cmd', 'value', 'duration', 'created_at', 'executed_at', 'auditAt', 'expiresAt', 'expires_at', 'expired', 'source', 'valueMeaning']),
       currentDeliveryVerified: false,
       timeMeaning: 'original_receipt_times_only_query_does_not_renew_command',
     }} : {}),
@@ -197,7 +199,7 @@ ${JSON.stringify({evidence: scopedEvidence, patient, displayGlucoseTarget: gluco
 ${trendReview ? 'NS 快照附有 missingInputEvidence 和 trendReview。按需参考 Skill 的 references/scheduled-trend-review.md：比较会改变判断的解释，用新 CGM 复核原来的预期。趋势吻合不证明活动发生，也不提供治疗参数或操作依据。' : ''}
 ${operation}
 发送前拦截时，按 detail 说明本地预检/参数限制，不要声称设备返回失败。输入和协议未变化时，不应再次尝试同一个不可编码命令，也不要用语义不同的操作替代。
-区分请求接收与执行终态：accepted 或初始接收回执表示服务器收到请求；原命令 ID 查询返回 status=succeeded、executionVerified=true 时，明确报告设备执行了命令及其参数，不得降级成“仅接收”“未确认”。pending/unknown 才表示尚未确认；只查询原操作编号，不重发。对成功的命令，结合命令时间线、设备回执、IOB/COB 和 CGM 变化作出最有证据支持的效果判断，不要以“无法证明因果”替代分析或堆砌免责声明。
+区分请求接收与执行终态：accepted 或初始接收回执表示服务器收到请求；原命令 ID 查询返回 status=succeeded、executionVerified=true 时，明确报告设备执行了命令及其参数，不得降级成“仅接收”“未确认”。若原操作回执为 reason=command_expired_unfetched（expired=true），表示命令超过中转站 TTL 未被手机拉取而作废（未执行、无部分输注风险，不代表参数非法或泵故障）；若连续多条指令过期且 compute_therapy_candidates 提示指令轮询通道疑似中断，则暂不提交空单并明确提示检查手机端 AAPS 轮询。pending/unknown 才表示尚未确认；只查询原操作编号，不重发。对成功的命令，结合命令时间线、设备回执、IOB/COB 和 CGM 变化作出最有证据支持的效果判断，不要以“无法证明因果”替代分析或堆砌免责声明。
 decisionFacts 是确定性时间、窗口和数值计算：直接引用时区、Profile 时段、低值跨度、变化率、recordedInsulinU/recordedCarbsG 及实测减预测，不自行心算或猜删改。Bolus Wizard 是计算记录，不与 Meal/Correction Bolus 叠加。tempBasals.nominalEndAt 是该条记录的名义到期时间，不是当前设备执行证明；submittedAt、executed_at、auditAt、lastCheckedAt 含义不同。trendReview 检验逐一对应 forecastRunId、minutes、targetAt、observedAt；误差为实测减预测；负速率从 -2 变 -1 是下降减缓。中转站联系/上传时间不是 BG/IOB 采样时间，不能据此计算衰减速率。
 schedule_goal_wake 默认保留最早额外唤醒（若需覆盖旧唤醒传 replace=true）；它不改变例行周期，以工具返回的 scheduled/at/scheduler 为准。例行检查间隔 ${intervalMinutes} 分钟，仅在需要非例行节点复查时调用 schedule_goal_wake。最终简明说明证据、判断、实际操作或不操作的理由、回执与下一次检查。`;
 }

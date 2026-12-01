@@ -13,12 +13,72 @@ function toMgdl(value, unit) {
   return value;
 }
 
+const isExpiredOperation = item => Boolean(
+  item && item.status === 'failed' &&
+  (item.expired === true || item.reason === 'command_expired_unfetched' || item.commandEvidence?.expired === true)
+);
+
+function detectPollChannelStatus(previous, relayData, nowMs) {
+  if (relayData?.command_channel_online === false) {
+    return {
+      stale: true,
+      reason: 'relay_reported_command_channel_offline',
+      lastPollAt: typeof relayData.last_poll_at === 'string' ? relayData.last_poll_at : null,
+      consecutiveExpiredCount: 0,
+    };
+  }
+  if (!Array.isArray(previous) || !previous.length) {
+    return {stale: false, reason: 'ok', consecutiveExpiredCount: 0};
+  }
+  const windowMs = 90 * 60000;
+  const backoffMs = 20 * 60000;
+  const recentTerminal = [...previous]
+    .filter(item => item && ['succeeded', 'failed'].includes(item.status) && item.reason !== 'device_preflight_failed')
+    .map(item => ({
+      item,
+      atMs: Date.parse(item.commandEvidence?.executed_at ?? item.commandEvidence?.auditAt ?? item.submittedAt ?? ''),
+    }))
+    .filter(entry => Number.isFinite(entry.atMs) && entry.atMs <= nowMs + 60000 && nowMs - entry.atMs <= windowMs)
+    .sort((a, b) => b.atMs - a.atMs);
+
+  let consecutiveExpiredCount = 0;
+  for (const entry of recentTerminal) {
+    if (isExpiredOperation(entry.item)) consecutiveExpiredCount++;
+    else break;
+  }
+  if (consecutiveExpiredCount >= 2) {
+    const latestExpiredMs = recentTerminal[0].atMs;
+    const elapsedMs = Math.max(0, nowMs - latestExpiredMs);
+    if (elapsedMs < backoffMs) {
+      return {
+        stale: true,
+        reason: 'consecutive_expired_commands',
+        consecutiveExpiredCount,
+        backoffRemainingMinutes: round1((backoffMs - elapsedMs) / 60000),
+      };
+    }
+    return {
+      stale: false,
+      reason: 'backoff_elapsed_probe_allowed',
+      consecutiveExpiredCount,
+    };
+  }
+  return {stale: false, reason: 'ok', consecutiveExpiredCount};
+}
+
 function findActiveAgentActions(previous, nowMs) {
   const active = {tempBasal: null, extendedBolus: null, tempTarget: null, recentBolusMinutesAgo: null};
   if (!Array.isArray(previous)) return active;
   // Walk chronologically so later cancellations or replacements supersede earlier ones.
   const ordered = [...previous]
-    .filter(item => item && ['succeeded', 'accepted'].includes(item.status))
+    .filter(item => {
+      if (!item || !['succeeded', 'accepted'].includes(item.status)) return false;
+      if (item.status === 'accepted') {
+        const expMs = Date.parse(item.commandEvidence?.expiresAt ?? item.commandEvidence?.expires_at ?? '');
+        if (Number.isFinite(expMs) && expMs <= nowMs) return false;
+      }
+      return true;
+    })
     .sort((a, b) => Date.parse(a.submittedAt ?? 0) - Date.parse(b.submittedAt ?? 0));
   for (const item of ordered) {
     const startMs = Date.parse(item.commandEvidence?.executed_at ?? item.commandEvidence?.auditAt ?? item.submittedAt ?? '');
@@ -114,6 +174,7 @@ export function computeTherapyCandidates({decisionFacts, pump, trendReview, prev
   const relayIob = typeof relayData.iob === 'number' && Number.isFinite(relayData.iob) ? relayData.iob : null;
   const relayCob = typeof relayData.cob === 'number' && Number.isFinite(relayData.cob) ? relayData.cob : null;
   const activeAgent = findActiveAgentActions(previous, nowMs);
+  const pollChannelStatus = detectPollChannelStatus(previous, relayData, nowMs);
 
   const candidates = [];
   const addCandidate = (tool, parameters, category, priority, rationale, calculation = undefined) => {
@@ -245,11 +306,14 @@ export function computeTherapyCandidates({decisionFacts, pump, trendReview, prev
   }
 
   candidates.sort((a, b) => a.priority - b.priority);
+  const pollBlocked = pollChannelStatus.stale === true;
+  const finalCandidates = pollBlocked ? [] : candidates;
   return {
     status: 'available',
     regime,
     controlOwnership: 'primary_controller_for_configured_device',
-    deviceReadyForWrite: relayOnline && pumpConnected,
+    deviceReadyForWrite: relayOnline && pumpConnected && !pollBlocked,
+    pollChannelStatus,
     inputs: {
       bgMgdl: bg, cgmAgeMinutes: currentCgm.ageMinutes ?? null,
       ratesMgdlPerMin: {m5: rate5, m15: rate15, m30: rate30},
@@ -261,7 +325,9 @@ export function computeTherapyCandidates({decisionFacts, pump, trendReview, prev
     },
     safetyCaps,
     activeAgentActions: activeAgent,
-    candidates,
-    note: 'Deterministic bounded candidates computed from verified Profile, CGM, and configured relay status. External Nightscout loop records do not represent active control on the configured device. Select at most one primary insulin action per cycle (may pair with temp_target if appropriate) and verify safety before submission.',
+    candidates: finalCandidates,
+    note: pollBlocked
+      ? '手机端指令轮询通道疑似中断（近期连续多条指令超时未被拉取或中转站报告指令通道离线），本轮暂停生成新写入候选；请提示用户检查手机端 AAPS 轮询并继续观察血糖，待冷却窗口过后或设备恢复拉取自动解锁。'
+      : 'Deterministic bounded candidates computed from verified Profile, CGM, and configured relay status. External Nightscout loop records do not represent active control on the configured device. Select at most one primary insulin action per cycle (may pair with temp_target if appropriate) and verify safety before submission.',
   };
 }
